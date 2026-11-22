@@ -1,7 +1,9 @@
 import {
 	App,
+	Editor,
 	ItemView,
 	MarkdownRenderer,
+	MarkdownView,
 	Notice,
 	Plugin,
 	PluginSettingTab,
@@ -10,11 +12,26 @@ import {
 	TFolder,
 	WorkspaceLeaf,
 	moment,
+	normalizePath,
+	setIcon,
 } from 'obsidian';
 
 const VIEW_TYPE = 'local-copilot-view';
+const DATA_MARKER = 'local-copilot-data:';
 const DEFAULT_SYSTEM_PROMPT =
 	'You are a helpful assistant running locally via Ollama inside Obsidian. Answer concisely. Use Markdown formatting.';
+const VAULT_INSTRUCTIONS =
+	'Answer the question using the excerpts from the user\'s notes below. When you use a note, cite it as a wikilink, e.g. [[Note name]]. ' +
+	'If the excerpts don\'t contain the answer, say so plainly instead of guessing.';
+
+// ---------- Settings ----------
+
+interface CustomPrompt {
+	name: string;
+	prompt: string;
+}
+
+type ChatMode = 'chat' | 'vault';
 
 interface LocalCopilotSettings {
 	ollamaUrl: string;
@@ -22,7 +39,29 @@ interface LocalCopilotSettings {
 	systemPrompt: string;
 	includeActiveNote: boolean;
 	chatSaveFolder: string;
+	autosaveChats: boolean;
+	temperature: number;
+	contextWindow: number;
+	mode: ChatMode;
+	embeddingModel: string;
+	vaultResults: number;
+	excludedFolders: string[];
+	customPrompts: CustomPrompt[];
 }
+
+const DEFAULT_PROMPTS: CustomPrompt[] = [
+	{ name: 'Summarize', prompt: 'Summarize {selection} in a few tight bullet points.' },
+	{ name: 'Explain', prompt: 'Explain {selection} simply, as if I were learning it for the first time.' },
+	{
+		name: 'Fix grammar',
+		prompt: 'Fix the grammar and spelling in {selection}. Keep my wording and voice; change only what is wrong. Reply with the corrected text only.',
+	},
+	{
+		name: 'Make shorter',
+		prompt: 'Rewrite {selection} to about half its length without losing anything important. Reply with the rewritten text only.',
+	},
+	{ name: 'Quiz me', prompt: 'Write five questions that test whether I really understood {selection}. Don\'t give the answers yet.' },
+];
 
 const DEFAULT_SETTINGS: LocalCopilotSettings = {
 	ollamaUrl: 'http://localhost:11434',
@@ -30,32 +69,124 @@ const DEFAULT_SETTINGS: LocalCopilotSettings = {
 	systemPrompt: DEFAULT_SYSTEM_PROMPT,
 	includeActiveNote: true,
 	chatSaveFolder: 'Local Copilot Chats',
+	autosaveChats: true,
+	temperature: 0.7,
+	contextWindow: 8192,
+	mode: 'chat',
+	embeddingModel: 'nomic-embed-text',
+	vaultResults: 6,
+	excludedFolders: [],
+	customPrompts: DEFAULT_PROMPTS,
 };
+
+// ---------- Chat data ----------
 
 interface ChatMessage {
 	role: 'user' | 'assistant';
 	content: string;
+	sources?: string[]; // vault paths used to answer (Vault mode)
+	stopped?: boolean;
 }
+
+interface SavedChat {
+	version: 1;
+	created: number;
+	model: string;
+	messages: ChatMessage[];
+}
+
+interface SelectionContext {
+	text: string;
+	sourceName: string;
+}
+
+// ---------- Small helpers ----------
+
+function bytesToB64(bytes: Uint8Array): string {
+	let s = '';
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		s += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)));
+	}
+	return btoa(s);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+function textToB64(text: string): string {
+	return bytesToB64(new TextEncoder().encode(text));
+}
+
+function b64ToText(b64: string): string {
+	return new TextDecoder().decode(b64ToBytes(b64));
+}
+
+function vecToB64(v: Float32Array): string {
+	return bytesToB64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+}
+
+function b64ToVec(b64: string): Float32Array {
+	const bytes = b64ToBytes(b64);
+	return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+}
+
+function normalize(v: number[]): Float32Array {
+	let sum = 0;
+	for (const x of v) sum += x * x;
+	const len = Math.sqrt(sum) || 1;
+	const out = new Float32Array(v.length);
+	for (let i = 0; i < v.length; i++) out[i] = v[i] / len;
+	return out;
+}
+
+function dot(a: Float32Array, b: Float32Array): number {
+	let s = 0;
+	const n = Math.min(a.length, b.length);
+	for (let i = 0; i < n; i++) s += a[i] * b[i];
+	return s;
+}
+
+function icon(el: HTMLElement, name: string): HTMLElement {
+	setIcon(el, name);
+	return el;
+}
+
+function iconButton(parent: HTMLElement, iconName: string, label: string, cls = ''): HTMLButtonElement {
+	const btn = parent.createEl('button', { cls: `lc-icon-btn clickable-icon ${cls}`.trim(), attr: { 'aria-label': label } });
+	setIcon(btn, iconName);
+	return btn;
+}
+
+function isAbortError(e: unknown): boolean {
+	return e instanceof DOMException ? e.name === 'AbortError' : (e as any)?.name === 'AbortError';
+}
+
+// ---------- Ollama ----------
 
 async function fetchOllamaModels(baseUrl: string): Promise<string[]> {
 	const res = await fetch(`${baseUrl}/api/tags`);
 	if (!res.ok) throw new Error(`Ollama error (${res.status})`);
 	const data = await res.json();
-	return (data.models ?? []).map((m: any) => m.name);
+	return (data.models ?? []).map((m: any) => m.name as string);
 }
 
 // Streams an Ollama /api/chat response (newline-delimited JSON chunks),
 // calling onChunk with the accumulated text so far after each token.
 async function streamOllamaChat(
 	baseUrl: string,
-	model: string,
-	messages: { role: string; content: string }[],
+	body: Record<string, unknown>,
+	signal: AbortSignal,
 	onChunk: (fullText: string) => void
 ): Promise<string> {
 	const res = await fetch(`${baseUrl}/api/chat`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ model, messages, stream: true }),
+		body: JSON.stringify({ ...body, stream: true }),
+		signal,
 	});
 	if (!res.ok || !res.body) {
 		let detail = '';
@@ -81,46 +212,313 @@ async function streamOllamaChat(
 		for (const line of lines) {
 			if (!line.trim()) continue;
 			const obj = JSON.parse(line);
+			if (obj.error) throw new Error(obj.error);
 			if (obj.message?.content) {
 				full += obj.message.content;
 				onChunk(full);
 			}
-			if (obj.error) throw new Error(obj.error);
 		}
 	}
 	return full;
 }
 
+async function ollamaEmbed(baseUrl: string, model: string, inputs: string[]): Promise<number[][]> {
+	const res = await fetch(`${baseUrl}/api/embed`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ model, input: inputs, truncate: true }),
+	});
+	if (!res.ok) {
+		let detail = '';
+		try {
+			detail = await res.text();
+		} catch {
+			// ignore
+		}
+		if (res.status === 404 || /not found/i.test(detail)) {
+			throw new Error(
+				`The embedding model "${model}" isn't installed. In Terminal run: ollama pull ${model}`
+			);
+		}
+		throw new Error(`Ollama embedding error (${res.status})${detail ? ` — ${detail}` : ''}`);
+	}
+	const data = await res.json();
+	return data.embeddings ?? [];
+}
+
+// ---------- Vault index (for Vault mode) ----------
+
+interface Chunk {
+	path: string;
+	heading: string;
+	text: string;
+	vec: Float32Array;
+}
+
+interface StoredFile {
+	mtime: number;
+	chunks: { heading: string; text: string; vec: string }[];
+}
+
+interface StoredIndex {
+	version: 1;
+	model: string;
+	files: Record<string, StoredFile>;
+}
+
+interface IndexProgress {
+	done: number;
+	total: number;
+}
+
+// Splits a note into heading-scoped passages of roughly 1,200 characters, so a
+// search can land on the paragraph that matters instead of the whole note.
+function chunkMarkdown(raw: string): { heading: string; text: string }[] {
+	const text = raw.replace(/^---\n[\s\S]*?\n---\n?/, '').replace(/%%[\s\S]*?%%/g, '');
+	const out: { heading: string; text: string }[] = [];
+	let heading = '';
+	let buf: string[] = [];
+	let size = 0;
+
+	const flush = () => {
+		const body = buf.join('\n').trim();
+		if (body.length > 20) out.push({ heading, text: body });
+		buf = [];
+		size = 0;
+	};
+
+	for (const line of text.split('\n')) {
+		const h = /^(#{1,6})\s+(.*)$/.exec(line);
+		if (h) {
+			flush();
+			heading = h[2].trim();
+			continue;
+		}
+		if (size + line.length > 1200 && size > 0 && line.trim() === '') {
+			flush();
+			continue;
+		}
+		buf.push(line);
+		size += line.length + 1;
+		if (size > 2000) flush(); // one giant paragraph: cut it anyway
+	}
+	flush();
+	return out;
+}
+
+class VaultIndex {
+	plugin: LocalCopilotPlugin;
+	chunks: Chunk[] = [];
+	stored: StoredIndex | null = null;
+	loaded = false;
+	running: Promise<IndexProgress> | null = null;
+
+	constructor(plugin: LocalCopilotPlugin) {
+		this.plugin = plugin;
+	}
+
+	get path(): string {
+		return normalizePath(`${this.plugin.manifest.dir}/vault-index.json`);
+	}
+
+	get app(): App {
+		return this.plugin.app;
+	}
+
+	get fileCount(): number {
+		return this.stored ? Object.keys(this.stored.files).length : 0;
+	}
+
+	isExcluded(path: string): boolean {
+		const p = path.toLowerCase();
+		const folders = [this.plugin.settings.chatSaveFolder, ...this.plugin.settings.excludedFolders]
+			.map((f) => normalizePath(f.trim()).toLowerCase())
+			.filter((f) => f && f !== '/');
+		return folders.some((f) => p === f || p.startsWith(`${f}/`));
+	}
+
+	async load(): Promise<void> {
+		if (this.loaded) return;
+		this.loaded = true;
+		try {
+			if (await this.app.vault.adapter.exists(this.path)) {
+				const parsed = JSON.parse(await this.app.vault.adapter.read(this.path)) as StoredIndex;
+				if (parsed.version === 1) this.stored = parsed;
+			}
+		} catch (e) {
+			console.error('Local Copilot: could not read the vault index, starting fresh:', e);
+			this.stored = null;
+		}
+		this.rebuildChunkCache();
+	}
+
+	rebuildChunkCache(): void {
+		this.chunks = [];
+		if (!this.stored) return;
+		for (const [path, file] of Object.entries(this.stored.files)) {
+			for (const c of file.chunks) {
+				this.chunks.push({ path, heading: c.heading, text: c.text, vec: b64ToVec(c.vec) });
+			}
+		}
+	}
+
+	async save(): Promise<void> {
+		if (this.stored) await this.app.vault.adapter.write(this.path, JSON.stringify(this.stored));
+	}
+
+	async clear(): Promise<void> {
+		this.stored = null;
+		this.chunks = [];
+		if (await this.app.vault.adapter.exists(this.path)) await this.app.vault.adapter.remove(this.path);
+	}
+
+	docPrefix(): string {
+		return /nomic/i.test(this.plugin.settings.embeddingModel) ? 'search_document: ' : '';
+	}
+
+	queryPrefix(): string {
+		return /nomic/i.test(this.plugin.settings.embeddingModel) ? 'search_query: ' : '';
+	}
+
+	// Brings the index up to date: embeds new or changed notes, drops deleted
+	// and excluded ones. Only changed notes cost anything, so it runs before
+	// every Vault-mode question.
+	update(onProgress?: (p: IndexProgress) => void): Promise<IndexProgress> {
+		if (!this.running) {
+			this.running = this.doUpdate(onProgress).finally(() => {
+				this.running = null;
+			});
+		}
+		return this.running;
+	}
+
+	private async doUpdate(onProgress?: (p: IndexProgress) => void): Promise<IndexProgress> {
+		await this.load();
+		const { settings } = this.plugin;
+		if (!this.stored || this.stored.model !== settings.embeddingModel) {
+			this.stored = { version: 1, model: settings.embeddingModel, files: {} };
+		}
+		const stored = this.stored;
+
+		const files = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f.path));
+		const live = new Set(files.map((f) => f.path));
+		let changed = false;
+		for (const path of Object.keys(stored.files)) {
+			if (!live.has(path)) {
+				delete stored.files[path];
+				changed = true;
+			}
+		}
+
+		const todo = files.filter((f) => stored.files[f.path]?.mtime !== f.stat.mtime);
+		const progress = { done: 0, total: todo.length };
+		onProgress?.(progress);
+
+		let sinceSave = 0;
+		for (const file of todo) {
+			const pieces = chunkMarkdown(await this.app.vault.cachedRead(file));
+			const entry: StoredFile = { mtime: file.stat.mtime, chunks: [] };
+			for (let i = 0; i < pieces.length; i += 32) {
+				const batch = pieces.slice(i, i + 32);
+				const vecs = await ollamaEmbed(
+					settings.ollamaUrl,
+					settings.embeddingModel,
+					batch.map((p) => `${this.docPrefix()}${file.basename}${p.heading ? ` › ${p.heading}` : ''}\n${p.text}`)
+				);
+				batch.forEach((p, j) => {
+					if (vecs[j]) entry.chunks.push({ heading: p.heading, text: p.text, vec: vecToB64(normalize(vecs[j])) });
+				});
+			}
+			stored.files[file.path] = entry;
+			changed = true;
+			progress.done++;
+			onProgress?.(progress);
+			if (++sinceSave >= 25) {
+				await this.save();
+				sinceSave = 0;
+			}
+		}
+
+		if (changed) {
+			await this.save();
+			this.rebuildChunkCache();
+		}
+		return progress;
+	}
+
+	async search(query: string, k: number): Promise<Chunk[]> {
+		const { settings } = this.plugin;
+		const [q] = await ollamaEmbed(settings.ollamaUrl, settings.embeddingModel, [`${this.queryPrefix()}${query}`]);
+		if (!q) return [];
+		const qv = normalize(q);
+		const scored = this.chunks
+			.filter((c) => !this.isExcluded(c.path))
+			.map((c) => ({ c, score: dot(qv, c.vec) }))
+			.sort((a, b) => b.score - a.score);
+
+		// At most two passages per note, so one long note can't crowd out the rest.
+		const perFile = new Map<string, number>();
+		const out: Chunk[] = [];
+		for (const { c } of scored) {
+			const n = perFile.get(c.path) ?? 0;
+			if (n >= 2) continue;
+			perFile.set(c.path, n + 1);
+			out.push(c);
+			if (out.length >= k) break;
+		}
+		return out;
+	}
+}
+
+// ---------- Popup items (@ mentions, / prompts, note picker) ----------
+
+interface PopupItem {
+	icon: string;
+	label: string;
+	detail?: string;
+	onSelect: () => void;
+}
+
+type PopupKind = 'mention' | 'slash' | 'picker';
+
+// ---------- The chat view ----------
+
 class LocalCopilotView extends ItemView {
 	plugin: LocalCopilotPlugin;
 	history: ChatMessage[] = [];
-	contextIncluded = true;
+	chatFile: TFile | null = null;
+	chatCreated = Date.now();
+
 	sending = false;
+	abortController: AbortController | null = null;
 	ollamaPollTimer: number | null = null;
+	availableModels: string[] = [];
 
 	additionalContextFiles: TFile[] = [];
 	activeNoteDismissedPath: string | null = null;
-	mentionActive = false;
-	mentionStartIndex = -1;
-	mentionResults: TFile[] = [];
-	mentionSelectedIndex = 0;
+	selectionContext: SelectionContext | null = null;
 
-	headerEl!: HTMLDivElement;
+	popupKind: PopupKind | null = null;
+	popupStartIndex = -1;
+	popupItems: PopupItem[] = [];
+	popupSelected = 0;
+
+	rootEl!: HTMLElement;
 	modelSelectEl!: HTMLSelectElement;
-	historyPopupEl!: HTMLDivElement;
+	modeButtons: Partial<Record<ChatMode, HTMLButtonElement>> = {};
+	historyPanelEl!: HTMLDivElement;
 	historyOpen = false;
-	contextChipRowEl!: HTMLDivElement;
 	messagesEl!: HTMLDivElement;
-	inputWrapperEl!: HTMLDivElement;
-	mentionPopupEl!: HTMLDivElement;
-	mentionListEl!: HTMLDivElement;
+	composerEl!: HTMLDivElement;
+	chipsEl!: HTMLDivElement;
+	popupEl!: HTMLDivElement;
+	popupListEl!: HTMLDivElement;
 	inputEl!: HTMLTextAreaElement;
 	sendBtn!: HTMLButtonElement;
 
 	constructor(leaf: WorkspaceLeaf, plugin: LocalCopilotPlugin) {
 		super(leaf);
 		this.plugin = plugin;
-		this.contextIncluded = plugin.settings.includeActiveNote;
 	}
 
 	getViewType(): string {
@@ -135,322 +533,455 @@ class LocalCopilotView extends ItemView {
 		return 'bot';
 	}
 
+	get settings(): LocalCopilotSettings {
+		return this.plugin.settings;
+	}
+
 	async onOpen(): Promise<void> {
 		const container = this.containerEl.children[1] as HTMLElement;
 		container.empty();
 		container.addClass('lc-container');
+		this.rootEl = container;
 
-		this.headerEl = container.createDiv({ cls: 'lc-header' });
-		this.headerEl.createDiv({ cls: 'lc-title', text: 'Local Copilot' });
+		// Header
+		const header = container.createDiv({ cls: 'lc-header' });
+		const brand = header.createDiv({ cls: 'lc-brand' });
+		icon(brand.createSpan({ cls: 'lc-brand-icon' }), 'bot');
+		brand.createSpan({ cls: 'lc-title', text: 'Local Copilot' });
+		const actions = header.createDiv({ cls: 'lc-header-actions' });
+		iconButton(actions, 'square-pen', 'New chat').addEventListener('click', () => this.startNewChat());
+		iconButton(actions, 'history', 'Chat history').addEventListener('click', () => this.toggleHistory());
+		iconButton(actions, 'file-down', 'Save chat as a note and open it').addEventListener('click', () =>
+			this.saveChatAndOpen()
+		);
 
-		const headerActions = this.headerEl.createDiv({ cls: 'lc-header-actions' });
-		const saveChatBtn = headerActions.createEl('button', { cls: 'lc-icon-btn', text: '💾', attr: { 'aria-label': 'Save chat as a note' } });
-		saveChatBtn.addEventListener('click', () => this.saveChatToNote());
-		const historyBtn = headerActions.createEl('button', { cls: 'lc-icon-btn', text: '🕐', attr: { 'aria-label': 'Saved chats' } });
-		historyBtn.addEventListener('click', () => this.toggleHistoryPopup());
-		const newChatBtn = headerActions.createEl('button', { cls: 'lc-icon-btn', text: '+', attr: { 'aria-label': 'New chat' } });
-		newChatBtn.addEventListener('click', () => this.startNewChat());
+		// Body: messages + history panel overlay
+		const body = container.createDiv({ cls: 'lc-body' });
+		this.messagesEl = body.createDiv({ cls: 'lc-messages' });
+		this.messagesEl.addEventListener('click', (e) => this.handleMessageLinkClick(e));
+		this.historyPanelEl = body.createDiv({ cls: 'lc-history-panel' });
 
-		this.modelSelectEl = this.headerEl.createEl('select', { cls: 'lc-model-select' });
-		this.modelSelectEl.addEventListener('change', async () => {
-			this.plugin.settings.model = this.modelSelectEl.value;
-			await this.plugin.saveSettings();
-		});
-		const refreshModelsBtn = headerActions.createEl('button', {
-			cls: 'lc-icon-btn',
-			text: '⟳',
-			attr: { 'aria-label': 'Reload model list' },
-		});
-		refreshModelsBtn.addEventListener('click', () => this.loadModelList());
-		this.loadModelList();
-
-		this.historyPopupEl = container.createDiv({ cls: 'lc-history-popup' });
-		this.historyPopupEl.style.display = 'none';
-
-		this.contextChipRowEl = container.createDiv({ cls: 'lc-context-row' });
-		this.renderContextChips();
-		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.renderContextChips()));
-		this.registerEvent(this.app.workspace.on('file-open', () => this.renderContextChips()));
-
-		this.mentionPopupEl = container.createDiv({ cls: 'lc-mention-popup' });
-		this.mentionPopupEl.style.display = 'none';
-
-		this.messagesEl = container.createDiv({ cls: 'lc-messages' });
-		this.renderEmptyState();
-
-		this.inputWrapperEl = container.createDiv({ cls: 'lc-input-wrapper' });
-		const inputRow = this.inputWrapperEl.createDiv({ cls: 'lc-input-row' });
-		this.inputEl = inputRow.createEl('textarea', {
+		// Composer
+		this.composerEl = container.createDiv({ cls: 'lc-composer' });
+		this.popupEl = this.composerEl.createDiv({ cls: 'lc-popup' });
+		this.chipsEl = this.composerEl.createDiv({ cls: 'lc-chips' });
+		this.inputEl = this.composerEl.createEl('textarea', {
 			cls: 'lc-input',
-			attr: { placeholder: 'Ask your local model… (@ to add a note, Enter to send, Shift+Enter for a new line)', rows: '1' },
+			attr: { placeholder: 'Ask anything…  @ adds a note, / runs a prompt', rows: '1' },
 		});
 		this.inputEl.addEventListener('keydown', (e: KeyboardEvent) => this.handleInputKeydown(e));
 		this.inputEl.addEventListener('input', () => {
 			this.autoResizeInput();
-			this.updateMentionPopup();
+			this.updateInlinePopup();
+		});
+		this.inputEl.addEventListener('blur', () => {
+			window.setTimeout(() => {
+				if (this.popupKind !== 'picker') this.closePopup();
+			}, 120);
 		});
 
-		this.sendBtn = inputRow.createEl('button', { cls: 'lc-send-btn', text: '➤', attr: { 'aria-label': 'Send' } });
-		this.sendBtn.addEventListener('click', () => this.handleSend());
+		const toolbar = this.composerEl.createDiv({ cls: 'lc-toolbar' });
+		const left = toolbar.createDiv({ cls: 'lc-toolbar-left' });
+		iconButton(left, 'at-sign', 'Add a note as context').addEventListener('click', () => this.openNotePicker());
 
+		const modeSwitch = left.createDiv({ cls: 'lc-mode-switch' });
+		(['chat', 'vault'] as ChatMode[]).forEach((mode) => {
+			const btn = modeSwitch.createEl('button', {
+				cls: 'lc-mode-btn',
+				text: mode === 'chat' ? 'Chat' : 'Vault',
+				attr: { 'aria-label': mode === 'chat' ? 'Chat with the model' : 'Answer from your whole vault' },
+			});
+			btn.addEventListener('click', () => this.setMode(mode));
+			this.modeButtons[mode] = btn;
+		});
+
+		const modelWrap = left.createDiv({ cls: 'lc-model-wrap' });
+		this.modelSelectEl = modelWrap.createEl('select', { cls: 'lc-model-select' });
+		this.modelSelectEl.addEventListener('change', async () => {
+			this.settings.model = this.modelSelectEl.value;
+			await this.plugin.saveSettings();
+			if (this.history.length === 0) this.renderEmptyState();
+		});
+
+		this.sendBtn = toolbar.createEl('button', { cls: 'lc-send-btn', attr: { 'aria-label': 'Send' } });
+		setIcon(this.sendBtn, 'arrow-up');
+		this.sendBtn.addEventListener('click', () => (this.sending ? this.stopGenerating() : this.handleSend()));
+
+		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.renderChips()));
+		this.registerEvent(this.app.workspace.on('file-open', () => this.renderChips()));
+
+		this.refreshModeButtons();
+		this.renderChips();
+		this.renderEmptyState();
+		this.loadModelList();
 		this.inputEl.focus();
 	}
 
 	async onClose(): Promise<void> {
 		this.stopOllamaPolling();
+		this.abortController?.abort();
 	}
+
+	// ---------- Mode ----------
+
+	async setMode(mode: ChatMode): Promise<void> {
+		this.settings.mode = mode;
+		await this.plugin.saveSettings();
+		this.refreshModeButtons();
+		if (this.history.length === 0) this.renderEmptyState();
+	}
+
+	refreshModeButtons(): void {
+		for (const [mode, btn] of Object.entries(this.modeButtons)) {
+			btn?.toggleClass('is-active', mode === this.settings.mode);
+		}
+		this.composerEl.toggleClass('lc-vault-mode', this.settings.mode === 'vault');
+	}
+
+	// ---------- Empty state ----------
 
 	renderEmptyState(): void {
 		this.messagesEl.empty();
-		this.messagesEl.createDiv({
-			cls: 'lc-empty',
-			text: `Your local AI assistant, running entirely through Ollama at ${this.plugin.settings.ollamaUrl}. Nothing leaves this machine.`,
+		const wrap = this.messagesEl.createDiv({ cls: 'lc-empty-state' });
+		icon(wrap.createDiv({ cls: 'lc-empty-icon' }), this.settings.mode === 'vault' ? 'library' : 'bot');
+		wrap.createDiv({
+			cls: 'lc-empty-title',
+			text: this.settings.mode === 'vault' ? 'Ask your vault' : 'How can I help?',
 		});
-	}
+		const model = this.settings.model || 'your local model';
+		wrap.createDiv({
+			cls: 'lc-empty-sub',
+			text:
+				this.settings.mode === 'vault'
+					? `Finds the notes that answer your question and hands them to ${model}. Nothing leaves this Mac.`
+					: `Running ${model} through Ollama. Nothing leaves this Mac.`,
+		});
 
-	renderContextChips(): void {
-		this.contextChipRowEl.empty();
-
-		const addBtn = this.contextChipRowEl.createEl('button', { cls: 'lc-add-context-btn', text: '@ Add context' });
-		addBtn.addEventListener('click', () => this.openContextPicker());
-
-		const activeFile = this.app.workspace.getActiveFile();
-		if (
-			activeFile instanceof TFile &&
-			this.plugin.settings.includeActiveNote &&
-			activeFile.path !== this.activeNoteDismissedPath
-		) {
-			this.contextIncluded = true;
-			this.renderChip(activeFile, true);
-		} else {
-			this.contextIncluded = false;
+		if (this.settings.mode === 'vault') {
+			const status = wrap.createDiv({ cls: 'lc-index-status' });
+			this.plugin.index.load().then(() => {
+				const n = this.plugin.index.fileCount;
+				status.setText(
+					n > 0
+						? `${n} notes indexed. New and changed notes are picked up automatically.`
+						: 'Not indexed yet. The first question builds the index, which can take a few minutes.'
+				);
+			});
 		}
 
+		const suggestions = wrap.createDiv({ cls: 'lc-suggestions' });
+		for (const p of this.settings.customPrompts.slice(0, 4)) {
+			const s = suggestions.createEl('button', { cls: 'lc-suggestion' });
+			icon(s.createSpan({ cls: 'lc-suggestion-icon' }), 'sparkles');
+			s.createSpan({ text: p.name });
+			s.addEventListener('click', () => this.applyPrompt(p, -1));
+		}
+	}
+
+	// ---------- Context chips ----------
+
+	get activeNoteInContext(): TFile | null {
+		const f = this.app.workspace.getActiveFile();
+		if (f instanceof TFile && this.settings.includeActiveNote && f.path !== this.activeNoteDismissedPath) return f;
+		return null;
+	}
+
+	renderChips(): void {
+		if (!this.chipsEl) return;
+		this.chipsEl.empty();
+
+		const active = this.activeNoteInContext;
+		if (active) {
+			this.renderChip('file-text', active.basename, 'Current note', () => {
+				this.activeNoteDismissedPath = active.path;
+				this.renderChips();
+			}, true);
+		}
 		for (const file of this.additionalContextFiles) {
-			this.renderChip(file, false);
-		}
-	}
-
-	renderChip(file: TFile, isActiveNoteChip: boolean): void {
-		const chip = this.contextChipRowEl.createDiv({ cls: 'lc-chip' });
-		if (isActiveNoteChip) chip.addClass('lc-chip-active-note');
-		chip.createSpan({ cls: 'lc-chip-icon', text: '📄' });
-		chip.createSpan({ cls: 'lc-chip-label', text: file.basename });
-		const dismiss = chip.createSpan({ cls: 'lc-chip-dismiss', text: '✕' });
-		dismiss.addEventListener('click', () => {
-			if (isActiveNoteChip) {
-				this.activeNoteDismissedPath = file.path;
-				this.contextIncluded = false;
-				this.renderContextChips();
-			} else {
+			this.renderChip('file-text', file.basename, file.path, () => {
 				this.additionalContextFiles = this.additionalContextFiles.filter((f) => f.path !== file.path);
-				this.renderContextChips();
-			}
-		});
+				this.renderChips();
+			});
+		}
+		if (this.selectionContext) {
+			const words = this.selectionContext.text.trim().split(/\s+/).length;
+			this.renderChip('text-select', `Selection · ${words} words`, `From ${this.selectionContext.sourceName}`, () => {
+				this.selectionContext = null;
+				this.renderChips();
+			});
+		}
+		this.chipsEl.toggleClass('is-empty', this.chipsEl.childElementCount === 0);
 	}
 
-	// ---------- @ mention picker ----------
+	renderChip(iconName: string, label: string, tooltip: string, onDismiss: () => void, isCurrent = false): void {
+		const chip = this.chipsEl.createDiv({ cls: 'lc-chip', attr: { 'aria-label': tooltip } });
+		if (isCurrent) chip.addClass('lc-chip-current');
+		icon(chip.createSpan({ cls: 'lc-chip-icon' }), iconName);
+		chip.createSpan({ cls: 'lc-chip-label', text: label });
+		const x = chip.createSpan({ cls: 'lc-chip-dismiss', attr: { 'aria-label': 'Remove' } });
+		setIcon(x, 'x');
+		x.addEventListener('click', onDismiss);
+	}
+
+	addSelectionContext(text: string, sourceName: string): void {
+		this.selectionContext = { text, sourceName };
+		this.renderChips();
+		this.inputEl.focus();
+	}
+
+	// Grabs the selection from the note you were last in, if there is one.
+	captureEditorSelection(): boolean {
+		const view = this.plugin.getMarkdownView();
+		const text = view?.editor.getSelection() ?? '';
+		if (!view || !text.trim()) return false;
+		this.addSelectionContext(text, view.file?.basename ?? 'the note');
+		return true;
+	}
+
+	// ---------- Popups: @ mention, / prompts, note picker ----------
 
 	handleInputKeydown(e: KeyboardEvent): void {
-		if (this.mentionActive) {
+		if (this.popupKind && this.popupItems.length > 0) {
 			if (e.key === 'ArrowDown') {
 				e.preventDefault();
-				this.mentionSelectedIndex = (this.mentionSelectedIndex + 1) % this.mentionResults.length;
-				this.renderMentionResultsList();
+				this.popupSelected = (this.popupSelected + 1) % this.popupItems.length;
+				this.renderPopupList();
 				return;
 			}
 			if (e.key === 'ArrowUp') {
 				e.preventDefault();
-				this.mentionSelectedIndex = (this.mentionSelectedIndex - 1 + this.mentionResults.length) % this.mentionResults.length;
-				this.renderMentionResultsList();
+				this.popupSelected = (this.popupSelected - 1 + this.popupItems.length) % this.popupItems.length;
+				this.renderPopupList();
 				return;
 			}
 			if (e.key === 'Enter' || e.key === 'Tab') {
-				if (this.mentionResults.length > 0) {
-					e.preventDefault();
-					this.selectMention(this.mentionResults[this.mentionSelectedIndex]);
-					return;
-				}
-			}
-			if (e.key === 'Escape') {
 				e.preventDefault();
-				this.closeMentionPopup();
+				this.popupItems[this.popupSelected]?.onSelect();
 				return;
 			}
 		}
-
-		if (e.key === 'Enter' && !e.shiftKey) {
+		if (e.key === 'Escape') {
+			if (this.popupKind) {
+				e.preventDefault();
+				this.closePopup();
+				return;
+			}
+			if (this.sending) {
+				e.preventDefault();
+				this.stopGenerating();
+				return;
+			}
+		}
+		if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 			e.preventDefault();
 			this.handleSend();
 		}
 	}
 
-	updateMentionPopup(): void {
+	updateInlinePopup(): void {
 		const value = this.inputEl.value;
 		const cursor = this.inputEl.selectionStart ?? value.length;
-		const uptoCursor = value.slice(0, cursor);
-		const atIndex = uptoCursor.lastIndexOf('@');
+		const upto = value.slice(0, cursor);
 
-		if (atIndex === -1) {
-			this.closeMentionPopup();
-			return;
-		}
-		const query = uptoCursor.slice(atIndex + 1);
-		const charBefore = atIndex > 0 ? uptoCursor[atIndex - 1] : ' ';
-		if (query.includes('\n') || query.length > 60 || (!/\s/.test(charBefore) && atIndex !== 0)) {
-			this.closeMentionPopup();
+		// "/" at the very start of the message → saved prompts
+		const slash = /^\/([^\s/]*)$/.exec(upto);
+		if (slash) {
+			this.popupKind = 'slash';
+			this.popupStartIndex = 0;
+			this.setPopupItems(this.slashItems(slash[1]));
 			return;
 		}
 
-		this.mentionStartIndex = atIndex;
-		this.filterMentionResults(query);
-		this.renderMentionPopup();
+		// "@" after a space (or at the start) → note mention
+		const at = upto.lastIndexOf('@');
+		if (at !== -1) {
+			const query = upto.slice(at + 1);
+			const before = at > 0 ? upto[at - 1] : ' ';
+			if (!query.includes('\n') && query.length <= 60 && /\s/.test(before)) {
+				this.popupKind = 'mention';
+				this.popupStartIndex = at;
+				this.setPopupItems(this.noteItems(query));
+				return;
+			}
+		}
+		if (this.popupKind !== 'picker') this.closePopup();
 	}
 
-	// Opens the same picker via the "@ Add context" button instead of typing "@" —
-	// gets its own dedicated search input since there's no message text driving it.
-	openContextPicker(): void {
-		this.mentionStartIndex = -1; // sentinel: button-triggered, selecting won't touch the textarea
-		this.filterMentionResults('');
-		this.renderMentionPopup();
-	}
-
-	filterMentionResults(query: string): void {
+	slashItems(query: string): PopupItem[] {
 		const q = query.toLowerCase();
-		this.mentionResults = this.app.vault
+		return this.settings.customPrompts
+			.filter((p) => p.name.toLowerCase().includes(q))
+			.map((p) => ({
+				icon: 'sparkles',
+				label: p.name,
+				detail: p.prompt.replace(/\{selection\}/g, '…'),
+				onSelect: () => this.applyPrompt(p, 0),
+			}));
+	}
+
+	noteItems(query: string): PopupItem[] {
+		const q = query.toLowerCase();
+		return this.app.vault
 			.getMarkdownFiles()
 			.filter((f) => f.basename.toLowerCase().includes(q))
-			.sort((a, b) => a.basename.length - b.basename.length)
-			.slice(0, 8);
-		this.mentionSelectedIndex = 0;
+			.sort((a, b) => {
+				const aStarts = a.basename.toLowerCase().startsWith(q) ? 0 : 1;
+				const bStarts = b.basename.toLowerCase().startsWith(q) ? 0 : 1;
+				return aStarts - bStarts || b.stat.mtime - a.stat.mtime;
+			})
+			.slice(0, 8)
+			.map((f) => ({
+				icon: 'file-text',
+				label: f.basename,
+				detail: f.parent && f.parent.path !== '/' ? f.parent.path : undefined,
+				onSelect: () => this.selectNote(f),
+			}));
 	}
 
-	renderMentionPopup(): void {
-		this.mentionPopupEl.empty();
-		this.mentionActive = true;
-		this.mentionPopupEl.style.display = 'block';
-
-		let searchInput: HTMLInputElement | null = null;
-		if (this.mentionStartIndex === -1) {
-			searchInput = this.mentionPopupEl.createEl('input', {
-				type: 'text',
-				cls: 'lc-mention-search',
-				attr: { placeholder: 'Search notes…' },
-			});
-			searchInput.addEventListener('input', () => {
-				this.filterMentionResults(searchInput!.value);
-				this.renderMentionResultsList();
-			});
-			searchInput.addEventListener('keydown', (e: KeyboardEvent) => this.handleMentionSearchKeydown(e));
-		}
-
-		this.mentionListEl = this.mentionPopupEl.createDiv({ cls: 'lc-mention-list' });
-		this.renderMentionResultsList();
-
-		if (searchInput) searchInput.focus();
+	openNotePicker(): void {
+		this.popupKind = 'picker';
+		this.popupStartIndex = -1;
+		this.popupEl.empty();
+		this.popupEl.addClass('is-open');
+		const search = this.popupEl.createEl('input', {
+			type: 'text',
+			cls: 'lc-popup-search',
+			attr: { placeholder: 'Search notes…' },
+		});
+		search.addEventListener('input', () => this.setPopupItems(this.noteItems(search.value), false));
+		search.addEventListener('keydown', (e) => this.handleInputKeydown(e));
+		search.addEventListener('blur', () => window.setTimeout(() => this.closePopup(), 150));
+		this.popupListEl = this.popupEl.createDiv({ cls: 'lc-popup-list' });
+		this.setPopupItems(this.noteItems(''), false);
+		search.focus();
 	}
 
-	renderMentionResultsList(): void {
-		this.mentionListEl.empty();
-		if (this.mentionResults.length === 0) {
-			if (this.mentionStartIndex === -1) {
-				this.mentionListEl.createDiv({ cls: 'lc-empty', text: 'No matching notes.' });
-			} else {
-				this.closeMentionPopup();
+	setPopupItems(items: PopupItem[], rebuild = true): void {
+		this.popupItems = items;
+		this.popupSelected = 0;
+		if (rebuild) {
+			if (items.length === 0) {
+				this.closePopup();
+				return;
 			}
+			this.popupEl.empty();
+			this.popupEl.addClass('is-open');
+			this.popupListEl = this.popupEl.createDiv({ cls: 'lc-popup-list' });
+		}
+		this.renderPopupList();
+	}
+
+	renderPopupList(): void {
+		this.popupListEl.empty();
+		if (this.popupItems.length === 0) {
+			this.popupListEl.createDiv({ cls: 'lc-popup-empty', text: 'Nothing matches.' });
 			return;
 		}
-		this.mentionResults.forEach((file, idx) => {
-			const item = this.mentionListEl.createDiv({ cls: 'lc-mention-item' });
-			if (idx === this.mentionSelectedIndex) item.addClass('lc-mention-item-active');
-			item.createSpan({ cls: 'lc-mention-item-icon', text: '📄' });
-			item.createSpan({ cls: 'lc-mention-item-label', text: file.basename });
-			item.addEventListener('mousedown', (e) => {
-				e.preventDefault(); // keep focus on the search/textarea instead of the popup item
-				this.selectMention(file);
+		this.popupItems.forEach((item, i) => {
+			const row = this.popupListEl.createDiv({ cls: 'lc-popup-item' });
+			if (i === this.popupSelected) row.addClass('is-selected');
+			icon(row.createSpan({ cls: 'lc-popup-item-icon' }), item.icon);
+			const text = row.createDiv({ cls: 'lc-popup-item-text' });
+			text.createDiv({ cls: 'lc-popup-item-label', text: item.label });
+			if (item.detail) text.createDiv({ cls: 'lc-popup-item-detail', text: item.detail });
+			row.addEventListener('mousedown', (e) => {
+				e.preventDefault(); // keep focus where it is
+				item.onSelect();
+			});
+			row.addEventListener('mouseenter', () => {
+				this.popupSelected = i;
+				this.popupListEl.querySelectorAll('.lc-popup-item').forEach((el, j) => el.toggleClass('is-selected', j === i));
 			});
 		});
+		(this.popupListEl.children[this.popupSelected] as HTMLElement | undefined)?.scrollIntoView({ block: 'nearest' });
 	}
 
-	handleMentionSearchKeydown(e: KeyboardEvent): void {
-		if (e.key === 'ArrowDown') {
-			e.preventDefault();
-			if (this.mentionResults.length > 0) {
-				this.mentionSelectedIndex = (this.mentionSelectedIndex + 1) % this.mentionResults.length;
-				this.renderMentionResultsList();
-			}
-		} else if (e.key === 'ArrowUp') {
-			e.preventDefault();
-			if (this.mentionResults.length > 0) {
-				this.mentionSelectedIndex = (this.mentionSelectedIndex - 1 + this.mentionResults.length) % this.mentionResults.length;
-				this.renderMentionResultsList();
-			}
-		} else if (e.key === 'Enter') {
-			e.preventDefault();
-			if (this.mentionResults.length > 0) this.selectMention(this.mentionResults[this.mentionSelectedIndex]);
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			this.closeMentionPopup();
-		}
+	closePopup(): void {
+		this.popupKind = null;
+		this.popupItems = [];
+		this.popupEl.removeClass('is-open');
+		this.popupEl.empty();
 	}
 
-	closeMentionPopup(): void {
-		this.mentionActive = false;
-		this.mentionPopupEl.style.display = 'none';
-		this.mentionPopupEl.empty();
+	// Removes the typed "@query" or "/query" trigger from the textarea.
+	removeTrigger(): void {
+		if (this.popupStartIndex < 0) return;
+		const value = this.inputEl.value;
+		const cursor = this.inputEl.selectionStart ?? value.length;
+		this.inputEl.value = value.slice(0, this.popupStartIndex) + value.slice(cursor);
+		this.inputEl.setSelectionRange(this.popupStartIndex, this.popupStartIndex);
 	}
 
-	selectMention(file: TFile): void {
-		if (this.mentionStartIndex >= 0) {
-			const value = this.inputEl.value;
-			const cursor = this.inputEl.selectionStart ?? value.length;
-			const before = value.slice(0, this.mentionStartIndex);
-			const after = value.slice(cursor);
-			this.inputEl.value = `${before}${after}`;
-			const newCursor = before.length;
-			this.inputEl.setSelectionRange(newCursor, newCursor);
-			this.autoResizeInput();
-		}
-		this.closeMentionPopup();
+	selectNote(file: TFile): void {
+		this.removeTrigger();
+		this.closePopup();
 		if (!this.additionalContextFiles.some((f) => f.path === file.path)) {
 			this.additionalContextFiles.push(file);
-			this.renderContextChips();
 		}
+		this.renderChips();
+		this.autoResizeInput();
 		this.inputEl.focus();
 	}
 
+	// Drops a saved prompt into the box. If it works on {selection} and you have
+	// text highlighted in your note, the selection comes along as context.
+	applyPrompt(p: CustomPrompt, triggerStart: number): void {
+		if (triggerStart >= 0) this.removeTrigger();
+		this.closePopup();
+		if (p.prompt.includes('{selection}') && !this.selectionContext) this.captureEditorSelection();
+		const rest = this.inputEl.value.trim();
+		this.inputEl.value = rest ? `${p.prompt}\n\n${rest}` : p.prompt;
+		this.autoResizeInput();
+		this.inputEl.focus();
+		this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length);
+	}
+
+	resolvePlaceholders(text: string): string {
+		if (!text.includes('{selection}')) return text;
+		const target = this.selectionContext
+			? 'the selected text'
+			: this.activeNoteInContext
+			? `the note "${this.activeNoteInContext.basename}"`
+			: 'this';
+		return text.replace(/\{selection\}/g, target);
+	}
+
+	// ---------- Models ----------
+
 	async loadModelList(): Promise<void> {
-		this.modelSelectEl.empty();
 		try {
-			const models = await fetchOllamaModels(this.plugin.settings.ollamaUrl);
-			this.stopOllamaPolling(); // reachable now — stop any background retry loop
+			const models = (await fetchOllamaModels(this.settings.ollamaUrl)).filter((m) => !/embed/i.test(m));
+			this.stopOllamaPolling();
+			this.availableModels = models;
+			this.modelSelectEl.empty();
 			if (models.length === 0) {
 				this.modelSelectEl.createEl('option', { text: 'No models found' });
 				return;
 			}
-			for (const name of models) {
-				this.modelSelectEl.createEl('option', { text: name, value: name });
-			}
-			const current = this.plugin.settings.model;
+			for (const name of models) this.modelSelectEl.createEl('option', { text: name, value: name });
+			const current = this.settings.model;
 			if (current && models.includes(current)) {
 				this.modelSelectEl.value = current;
 			} else {
 				this.modelSelectEl.value = models[0];
-				this.plugin.settings.model = models[0];
+				this.settings.model = models[0];
 				await this.plugin.saveSettings();
 			}
+			this.composerEl.removeClass('lc-offline');
+			if (this.history.length === 0) this.renderEmptyState();
 		} catch (e) {
-			this.modelSelectEl.createEl('option', { text: 'Ollama unreachable' });
+			this.modelSelectEl.empty();
+			this.modelSelectEl.createEl('option', { text: 'Ollama offline' });
+			this.composerEl.addClass('lc-offline');
 			console.error('Local Copilot: could not load model list:', e);
 			this.startOllamaPolling();
 		}
 	}
 
-	// Retries in the background every 5s until Ollama becomes reachable, so the
-	// panel self-heals (e.g. if it was opened before Ollama finished starting)
-	// without the user having to notice and click the manual refresh button.
+	// Retries every 5 s until Ollama answers, so the panel heals itself if it
+	// opened before Ollama finished starting.
 	startOllamaPolling(): void {
-		if (this.ollamaPollTimer) return; // already polling
+		if (this.ollamaPollTimer) return;
 		this.ollamaPollTimer = window.setInterval(() => this.loadModelList(), 5000);
 	}
 
@@ -461,304 +992,635 @@ class LocalCopilotView extends ItemView {
 		}
 	}
 
-	async saveChatToNote(): Promise<void> {
-		if (this.history.length === 0) {
-			new Notice('Nothing to save yet.');
-			return;
-		}
-
-		const folder = this.plugin.settings.chatSaveFolder;
-		if (folder && !this.app.vault.getAbstractFileByPath(folder)) {
-			await this.app.vault.createFolder(folder).catch(() => {});
-		}
-
-		const firstUserMsg = this.history.find((m) => m.role === 'user')?.content ?? 'chat';
-		const titleSnippet =
-			firstUserMsg
-				.slice(0, 50)
-				.replace(/[\\/:*?"<>|#^[\]]/g, '')
-				.trim() || 'chat';
-		const stamp = moment().format('YYYY-MM-DD HH-mm-ss');
-		const filename = `${titleSnippet} — ${stamp}.md`;
-		const path = folder ? `${folder}/${filename}` : filename;
-
-		const lines: string[] = [
-			`# ${titleSnippet}`,
-			'',
-			`*Saved from Local Copilot — model: ${this.plugin.settings.model || 'unknown'} — ${moment().format('YYYY-MM-DD HH:mm')}*`,
-			'',
-		];
-		for (const turn of this.history) {
-			lines.push(`### ${turn.role === 'user' ? 'You' : 'Assistant'}`, '', turn.content, '');
-		}
-
-		try {
-			const file = await this.app.vault.create(path, lines.join('\n'));
-			new Notice(`Chat saved to ${file.path}`);
-			if (this.historyOpen) this.renderHistoryPopup();
-		} catch (e) {
-			console.error('Local Copilot: failed to save chat:', e);
-			new Notice(`Could not save chat: ${e}`);
-		}
-	}
-
-	// ---------- Saved chat history (browse / open / delete) ----------
-
-	toggleHistoryPopup(): void {
-		if (this.historyOpen) {
-			this.closeHistoryPopup();
-		} else {
-			this.historyOpen = true;
-			this.renderHistoryPopup();
-		}
-	}
-
-	closeHistoryPopup(): void {
-		this.historyOpen = false;
-		this.historyPopupEl.style.display = 'none';
-		this.historyPopupEl.empty();
-	}
-
-	renderHistoryPopup(): void {
-		this.historyPopupEl.empty();
-		this.historyPopupEl.style.display = 'block';
-
-		const folder = this.app.vault.getAbstractFileByPath(this.plugin.settings.chatSaveFolder);
-		const files = folder instanceof TFolder ? folder.children.filter((f): f is TFile => f instanceof TFile) : [];
-		files.sort((a, b) => b.stat.mtime - a.stat.mtime);
-
-		if (files.length === 0) {
-			this.historyPopupEl.createDiv({ cls: 'lc-empty', text: 'No saved chats yet — use 💾 to save the current conversation.' });
-			return;
-		}
-
-		for (const file of files) {
-			const row = this.historyPopupEl.createDiv({ cls: 'lc-history-item' });
-			const label = row.createSpan({ cls: 'lc-history-item-label', text: file.basename });
-			label.addEventListener('click', () => {
-				this.app.workspace.getLeaf(false).openFile(file);
-				this.closeHistoryPopup();
-			});
-			const del = row.createSpan({ cls: 'lc-history-item-delete', text: '🗑', attr: { 'aria-label': 'Delete saved chat' } });
-			del.addEventListener('click', async (e) => {
-				e.stopPropagation();
-				await this.app.vault.trash(file, true);
-				this.renderHistoryPopup();
-			});
-		}
-	}
-
-	startNewChat(): void {
-		this.history = [];
-		this.additionalContextFiles = [];
-		this.activeNoteDismissedPath = null;
-		this.renderContextChips();
-		this.renderEmptyState();
-	}
+	// ---------- Sending ----------
 
 	autoResizeInput(): void {
 		this.inputEl.style.height = 'auto';
-		this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 160)}px`;
+		this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 220)}px`;
+	}
+
+	setSending(sending: boolean): void {
+		this.sending = sending;
+		this.sendBtn.empty();
+		setIcon(this.sendBtn, sending ? 'square' : 'arrow-up');
+		this.sendBtn.setAttr('aria-label', sending ? 'Stop (Esc)' : 'Send');
+		this.sendBtn.toggleClass('is-stop', sending);
+	}
+
+	stopGenerating(): void {
+		this.abortController?.abort();
 	}
 
 	async handleSend(): Promise<void> {
-		const text = this.inputEl.value.trim();
-		if (!text || this.sending) return;
+		const raw = this.inputEl.value.trim();
+		if (!raw || this.sending) return;
 
-		if (!this.plugin.settings.model) {
-			await this.loadModelList(); // Ollama may have started after this panel was opened
-		}
-		if (!this.plugin.settings.model) {
-			new Notice('Local Copilot: no model available — is Ollama running?');
+		if (!this.settings.model || !this.availableModels.includes(this.settings.model)) await this.loadModelList();
+		if (!this.settings.model) {
+			new Notice('Local Copilot: no model available. Is Ollama running?');
 			return;
 		}
 
 		this.inputEl.value = '';
 		this.autoResizeInput();
+		this.closePopup();
+		if (this.history.length === 0) this.messagesEl.empty();
 		this.clearTrailingError();
 
-		if (this.messagesEl.querySelector('.lc-empty')) this.messagesEl.empty();
-
-		this.appendUserTurn(text);
+		this.history.push({ role: 'user', content: this.resolvePlaceholders(raw) });
+		this.renderMessage(this.history.length - 1);
 		await this.runAssistantTurn();
 	}
 
-	// Removes a leftover failed-attempt bubble (which was never added to history)
-	// before starting a fresh send/edit/regenerate, so it doesn't linger stale.
 	clearTrailingError(): void {
-		const last = this.messagesEl.lastElementChild;
-		if (last?.classList.contains('lc-bubble-error')) last.remove();
+		this.messagesEl.querySelectorAll('.lc-msg-error').forEach((el) => el.remove());
 	}
 
-	appendUserTurn(text: string): void {
-		const index = this.history.length;
-		this.history.push({ role: 'user', content: text });
-		this.renderUserBubble(text, index);
-	}
-
-	renderUserBubble(text: string, index: number): void {
-		const bubble = this.messagesEl.createDiv({ cls: 'lc-bubble lc-bubble-user' });
-		bubble.dataset.msgIndex = String(index);
-		const content = bubble.createDiv({ cls: 'lc-bubble-content' });
-		MarkdownRenderer.render(this.app, text, content, '', this);
-		this.addBubbleActions(bubble, index, 'user');
-		this.messagesEl.scrollTo({ top: this.messagesEl.scrollHeight });
-	}
-
-	// Streams a fresh assistant reply based on whatever this.history currently
-	// holds — shared by normal sends, post-edit resends, and regeneration.
+	// Streams a fresh assistant reply for whatever this.history holds. Shared by
+	// normal sends, edit-and-resend and regenerate.
 	async runAssistantTurn(): Promise<void> {
-		this.sending = true;
-		this.sendBtn.disabled = true;
+		this.setSending(true);
+		this.abortController = new AbortController();
+		const signal = this.abortController.signal;
 
-		const index = this.history.length;
-		const bubble = this.messagesEl.createDiv({ cls: 'lc-bubble lc-bubble-assistant lc-bubble-pending' });
-		const content = bubble.createDiv({ cls: 'lc-bubble-content' });
-		this.messagesEl.scrollTo({ top: this.messagesEl.scrollHeight });
+		const msgEl = this.messagesEl.createDiv({ cls: 'lc-msg lc-msg-assistant is-pending' });
+		const statusEl = msgEl.createDiv({ cls: 'lc-status' });
+		const content = msgEl.createDiv({ cls: 'lc-msg-content markdown-rendered' });
+		this.setStatus(statusEl, 'Thinking');
+		this.scrollToBottom();
 
+		let partial = '';
+		let sources: string[] = [];
 		try {
-			const messages = await this.buildMessages();
+			const built = await this.buildMessages(statusEl, signal);
+			sources = built.sources;
+			this.setStatus(statusEl, sources.length ? `Read ${sources.length} notes` : 'Thinking');
+
 			let lastRender = 0;
-			const reply = await streamOllamaChat(this.plugin.settings.ollamaUrl, this.plugin.settings.model, messages, (partial) => {
-				const now = Date.now();
-				if (now - lastRender < 60) return; // light throttle so streaming doesn't thrash the DOM
-				lastRender = now;
-				content.empty();
-				MarkdownRenderer.render(this.app, partial, content, '', this);
-				this.messagesEl.scrollTo({ top: this.messagesEl.scrollHeight });
-			});
-			content.empty();
-			await MarkdownRenderer.render(this.app, reply, content, '', this);
-			this.history.push({ role: 'assistant', content: reply });
-			bubble.dataset.msgIndex = String(index);
-			this.addBubbleActions(bubble, index, 'assistant');
+			const reply = await streamOllamaChat(
+				this.settings.ollamaUrl,
+				{
+					model: this.settings.model,
+					messages: built.messages,
+					options: { temperature: this.settings.temperature, num_ctx: this.settings.contextWindow },
+				},
+				signal,
+				(text) => {
+					partial = text;
+					statusEl.empty();
+					statusEl.hide();
+					const now = Date.now();
+					if (now - lastRender < 60) return; // light throttle so streaming doesn't thrash the DOM
+					lastRender = now;
+					content.empty();
+					MarkdownRenderer.render(this.app, text, content, '', this);
+					this.scrollToBottom(true);
+				}
+			);
+			this.history.push({ role: 'assistant', content: reply, sources });
 		} catch (e) {
-			console.error('Local Copilot: send failed:', e);
-			bubble.addClass('lc-bubble-error');
-			content.empty();
-			await MarkdownRenderer.render(this.app, `⚠️ ${e}`, content, '', this);
-		} finally {
-			bubble.removeClass('lc-bubble-pending');
-			this.sending = false;
-			this.sendBtn.disabled = false;
+			if (isAbortError(e)) {
+				if (partial.trim()) {
+					this.history.push({ role: 'assistant', content: partial, sources, stopped: true });
+				} else {
+					msgEl.remove();
+					this.finishTurn();
+					return;
+				}
+			} else {
+				console.error('Local Copilot: send failed:', e);
+				msgEl.empty();
+				msgEl.removeClass('is-pending');
+				msgEl.addClass('lc-msg-error');
+				const err = msgEl.createDiv({ cls: 'lc-msg-content' });
+				icon(err.createSpan({ cls: 'lc-error-icon' }), 'alert-triangle');
+				err.createSpan({ text: String(e instanceof Error ? e.message : e) });
+				this.finishTurn();
+				return;
+			}
 		}
+
+		msgEl.remove();
+		this.renderMessage(this.history.length - 1);
+		this.scrollToBottom(true);
+		this.finishTurn();
+		await this.autosave();
 	}
 
-	addBubbleActions(bubble: HTMLDivElement, index: number, role: 'user' | 'assistant'): void {
-		const actions = bubble.createDiv({ cls: 'lc-bubble-actions' });
+	finishTurn(): void {
+		this.abortController = null;
+		this.setSending(false);
+	}
 
-		const copyBtn = actions.createEl('button', { cls: 'lc-bubble-action-btn', text: '📋', attr: { 'aria-label': 'Copy' } });
-		copyBtn.addEventListener('click', async () => {
+	setStatus(el: HTMLElement, text: string): void {
+		el.empty();
+		el.show();
+		el.createSpan({ cls: 'lc-status-text', text });
+		const dots = el.createSpan({ cls: 'lc-dots' });
+		for (let i = 0; i < 3; i++) dots.createSpan();
+	}
+
+	scrollToBottom(onlyIfNear = false): void {
+		const el = this.messagesEl;
+		if (onlyIfNear && el.scrollHeight - el.scrollTop - el.clientHeight > 160) return;
+		el.scrollTo({ top: el.scrollHeight });
+	}
+
+	async buildMessages(
+		statusEl: HTMLElement,
+		signal: AbortSignal
+	): Promise<{ messages: { role: string; content: string }[]; sources: string[] }> {
+		const messages: { role: string; content: string }[] = [{ role: 'system', content: this.settings.systemPrompt }];
+		const sources: string[] = [];
+
+		const active = this.activeNoteInContext;
+		if (active) {
+			messages.push({
+				role: 'system',
+				content: `The user currently has the note "${active.basename}" open. Its content:\n\n${await this.app.vault.cachedRead(active)}`,
+			});
+		}
+		for (const file of this.additionalContextFiles) {
+			messages.push({
+				role: 'system',
+				content: `The user added the note "${file.basename}" as extra context. Its content:\n\n${await this.app.vault.cachedRead(file)}`,
+			});
+		}
+		if (this.selectionContext) {
+			messages.push({
+				role: 'system',
+				content: `The user selected this passage from "${this.selectionContext.sourceName}":\n\n"""\n${this.selectionContext.text}\n"""`,
+			});
+		}
+
+		if (this.settings.mode === 'vault') {
+			const question = [...this.history].reverse().find((m) => m.role === 'user')?.content ?? '';
+			const index = this.plugin.index;
+			await index.update((p) => {
+				if (p.total > 3) this.setStatus(statusEl, `Indexing your vault · ${p.done} of ${p.total} notes`);
+			});
+			if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+			this.setStatus(statusEl, 'Searching your notes');
+			const hits = await index.search(question, this.settings.vaultResults);
+			if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+			const excerpts = hits.map((c) => {
+				const name = c.path.replace(/\.md$/, '').split('/').pop();
+				if (!sources.includes(c.path)) sources.push(c.path);
+				return `### [[${name}]]${c.heading ? ` › ${c.heading}` : ''}\n${c.text}`;
+			});
+			messages.push({
+				role: 'system',
+				content: excerpts.length
+					? `${VAULT_INSTRUCTIONS}\n\n${excerpts.join('\n\n')}`
+					: `${VAULT_INSTRUCTIONS}\n\n(No matching notes were found.)`,
+			});
+		}
+
+		for (const turn of this.history) messages.push({ role: turn.role, content: turn.content });
+		return { messages, sources };
+	}
+
+	// ---------- Rendering messages ----------
+
+	renderAllMessages(): void {
+		this.messagesEl.empty();
+		if (this.history.length === 0) {
+			this.renderEmptyState();
+			return;
+		}
+		this.history.forEach((_, i) => this.renderMessage(i));
+		this.scrollToBottom();
+	}
+
+	renderMessage(index: number): void {
+		const msg = this.history[index];
+		const el = this.messagesEl.createDiv({ cls: `lc-msg lc-msg-${msg.role}` });
+		el.dataset.msgIndex = String(index);
+		const content = el.createDiv({ cls: 'lc-msg-content markdown-rendered' });
+		MarkdownRenderer.render(this.app, msg.content, content, '', this);
+
+		if (msg.role === 'assistant') {
+			if (msg.stopped) el.createDiv({ cls: 'lc-stopped', text: 'Stopped' });
+			if (msg.sources && msg.sources.length) {
+				const src = el.createDiv({ cls: 'lc-sources' });
+				src.createSpan({ cls: 'lc-sources-label', text: 'Sources' });
+				for (const path of msg.sources) {
+					const name = path.replace(/\.md$/, '').split('/').pop() ?? path;
+					const link = src.createEl('a', { cls: 'lc-source', text: name, attr: { 'aria-label': path } });
+					icon(link.createSpan({ cls: 'lc-source-icon' }), 'file-text');
+					link.prepend(link.lastChild as Node);
+					link.addEventListener('click', (e) => {
+						e.preventDefault();
+						this.app.workspace.openLinkText(path, '', e.metaKey || e.ctrlKey);
+					});
+				}
+			}
+		}
+		this.addMessageActions(el, index, msg.role);
+	}
+
+	addMessageActions(el: HTMLElement, index: number, role: 'user' | 'assistant'): void {
+		const actions = el.createDiv({ cls: 'lc-msg-actions' });
+
+		const copy = iconButton(actions, 'copy', 'Copy');
+		copy.addEventListener('click', async () => {
 			await navigator.clipboard.writeText(this.history[index]?.content ?? '');
-			copyBtn.setText('✓');
-			window.setTimeout(() => copyBtn.setText('📋'), 1200);
+			copy.empty();
+			setIcon(copy, 'check');
+			window.setTimeout(() => {
+				copy.empty();
+				setIcon(copy, 'copy');
+			}, 1200);
 		});
 
 		if (role === 'user') {
-			const editBtn = actions.createEl('button', { cls: 'lc-bubble-action-btn', text: '✎', attr: { 'aria-label': 'Edit' } });
-			editBtn.addEventListener('click', () => this.beginEditMessage(bubble, index));
-		} else {
-			const regenBtn = actions.createEl('button', { cls: 'lc-bubble-action-btn', text: '⟳', attr: { 'aria-label': 'Regenerate' } });
-			regenBtn.addEventListener('click', () => this.regenerateResponse(index));
+			iconButton(actions, 'pencil', 'Edit and resend').addEventListener('click', () => this.beginEdit(el, index));
+			return;
 		}
+		iconButton(actions, 'text-cursor-input', 'Insert at cursor').addEventListener('click', () =>
+			this.insertIntoNote(index, 'insert')
+		);
+		iconButton(actions, 'replace', 'Replace selection').addEventListener('click', () =>
+			this.insertIntoNote(index, 'replace')
+		);
+		iconButton(actions, 'refresh-cw', 'Regenerate').addEventListener('click', () => this.regenerate(index));
 	}
 
-	beginEditMessage(bubble: HTMLDivElement, index: number): void {
+	handleMessageLinkClick(e: MouseEvent): void {
+		const a = (e.target as HTMLElement).closest('a.internal-link') as HTMLAnchorElement | null;
+		if (!a) return;
+		e.preventDefault();
+		const target = a.dataset.href ?? a.getAttribute('href') ?? '';
+		if (target) this.app.workspace.openLinkText(target, '', e.metaKey || e.ctrlKey);
+	}
+
+	// ---------- Insert into note ----------
+
+	insertIntoNote(index: number, how: 'insert' | 'replace'): void {
+		const text = this.history[index]?.content ?? '';
+		const view = this.plugin.getMarkdownView();
+		if (!view) {
+			new Notice('Open a note first, then try again.');
+			return;
+		}
+		const editor: Editor = view.editor;
+		if (how === 'replace') {
+			if (!editor.getSelection()) {
+				new Notice('Select the text you want replaced in your note first.');
+				return;
+			}
+			editor.replaceSelection(text);
+		} else {
+			const pos = editor.getCursor('to');
+			editor.replaceRange(text, pos);
+			const lines = text.split('\n');
+			editor.setCursor({
+				line: pos.line + lines.length - 1,
+				ch: (lines.length === 1 ? pos.ch : 0) + lines[lines.length - 1].length,
+			});
+		}
+		this.app.workspace.setActiveLeaf(view.leaf, { focus: true });
+		new Notice(how === 'replace' ? 'Selection replaced.' : 'Inserted into the note.');
+	}
+
+	// ---------- Edit / regenerate ----------
+
+	beginEdit(el: HTMLElement, index: number): void {
 		if (this.sending) return;
 		const original = this.history[index]?.content ?? '';
-		const content = bubble.querySelector('.lc-bubble-content') as HTMLElement;
-		content.empty();
-		bubble.addClass('lc-bubble-editing');
+		el.empty();
+		el.addClass('is-editing');
 
-		const textarea = content.createEl('textarea', { cls: 'lc-bubble-edit-input' });
+		const textarea = el.createEl('textarea', { cls: 'lc-edit-input' });
 		textarea.value = original;
+		const controls = el.createDiv({ cls: 'lc-edit-controls' });
+		const cancel = controls.createEl('button', { text: 'Cancel' });
+		const save = controls.createEl('button', { cls: 'mod-cta', text: 'Save & resend' });
 
-		const controls = content.createDiv({ cls: 'lc-bubble-edit-controls' });
-		const cancelBtn = controls.createEl('button', { text: 'Cancel' });
-		const saveBtn = controls.createEl('button', { cls: 'mod-cta', text: 'Save & resend' });
-
-		cancelBtn.addEventListener('click', () => {
-			bubble.removeClass('lc-bubble-editing');
-			content.empty();
-			MarkdownRenderer.render(this.app, original, content, '', this);
+		cancel.addEventListener('click', () => this.renderAllMessages());
+		save.addEventListener('click', () => this.commitEdit(index, textarea.value.trim()));
+		textarea.addEventListener('keydown', (e) => {
+			if (e.key === 'Enter' && !e.shiftKey) {
+				e.preventDefault();
+				this.commitEdit(index, textarea.value.trim());
+			} else if (e.key === 'Escape') {
+				this.renderAllMessages();
+			}
 		});
-		saveBtn.addEventListener('click', () => this.commitEdit(index, textarea.value.trim()));
-
+		textarea.style.height = `${Math.min(textarea.scrollHeight + 4, 240)}px`;
 		textarea.focus();
 		textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 	}
 
-	// Truncates history (and the matching bubbles) from the edited message onward,
-	// then resends with the new text — same as ChatGPT/Copilot's "edit and resend".
+	// Cuts the chat back to the edited message and resends it.
 	async commitEdit(index: number, newText: string): Promise<void> {
 		if (!newText || this.sending) return;
-
 		this.history = this.history.slice(0, index);
-		this.messagesEl.querySelectorAll('.lc-bubble').forEach((el) => {
-			const idxAttr = (el as HTMLElement).dataset.msgIndex;
-			if (idxAttr !== undefined && Number(idxAttr) >= index) el.remove();
-		});
-
-		this.appendUserTurn(newText);
+		this.history.push({ role: 'user', content: this.resolvePlaceholders(newText) });
+		this.renderAllMessages();
 		await this.runAssistantTurn();
 	}
 
-	// Drops this assistant reply and re-runs the same request for a fresh one.
-	async regenerateResponse(index: number): Promise<void> {
+	async regenerate(index: number): Promise<void> {
 		if (this.sending) return;
-		this.clearTrailingError();
-		this.messagesEl.querySelector(`.lc-bubble[data-msg-index="${index}"]`)?.remove();
 		this.history = this.history.slice(0, index);
+		this.renderAllMessages();
 		await this.runAssistantTurn();
 	}
 
-	async buildMessages(): Promise<{ role: string; content: string }[]> {
-		const messages: { role: string; content: string }[] = [{ role: 'system', content: this.plugin.settings.systemPrompt }];
+	// ---------- Saving chats ----------
 
-		if (this.contextIncluded) {
-			const file = this.app.workspace.getActiveFile();
-			if (file instanceof TFile) {
-				const content = await this.app.vault.read(file);
-				messages.push({
-					role: 'system',
-					content: `The user currently has the note "${file.basename}" open. Its content:\n\n${content}`,
-				});
+	chatTitle(): string {
+		const first = this.history.find((m) => m.role === 'user')?.content ?? 'Chat';
+		return (
+			first
+				.split('\n')[0]
+				.replace(/[\\/:*?"<>|#^[\]{}]/g, '')
+				.replace(/\s+/g, ' ')
+				.trim()
+				.slice(0, 60)
+				.trim() || 'Chat'
+		);
+	}
+
+	chatMarkdown(): string {
+		const title = this.chatTitle();
+		const lines = [
+			`# ${title}`,
+			'',
+			`*Local Copilot · ${this.settings.model || 'unknown model'} · ${moment(this.chatCreated).format('YYYY-MM-DD HH:mm')}*`,
+			'',
+		];
+		for (const m of this.history) {
+			lines.push(`### ${m.role === 'user' ? 'You' : 'Assistant'}`, '', m.content, '');
+			if (m.sources?.length) {
+				lines.push(`Sources: ${m.sources.map((p) => `[[${p.replace(/\.md$/, '')}]]`).join(', ')}`, '');
 			}
 		}
-
-		for (const file of this.additionalContextFiles) {
-			const content = await this.app.vault.read(file);
-			messages.push({
-				role: 'system',
-				content: `The user added the note "${file.basename}" as extra context. Its content:\n\n${content}`,
-			});
-		}
-
-		for (const turn of this.history) {
-			messages.push({ role: turn.role, content: turn.content });
-		}
-		return messages;
+		const data: SavedChat = { version: 1, created: this.chatCreated, model: this.settings.model, messages: this.history };
+		lines.push('%%', `${DATA_MARKER} ${textToB64(JSON.stringify(data))}`, '%%', '');
+		return lines.join('\n');
 	}
 
+	async writeChatFile(): Promise<TFile | null> {
+		if (this.history.length === 0) return null;
+		const folder = normalizePath(this.settings.chatSaveFolder || DEFAULT_SETTINGS.chatSaveFolder);
+		const body = this.chatMarkdown();
+
+		if (this.chatFile && this.app.vault.getAbstractFileByPath(this.chatFile.path)) {
+			await this.app.vault.modify(this.chatFile, body);
+			return this.chatFile;
+		}
+		if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder).catch(() => {});
+		const base = `${this.chatTitle()} — ${moment(this.chatCreated).format('YYYY-MM-DD HH-mm-ss')}`;
+		let path = normalizePath(`${folder}/${base}.md`);
+		for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = normalizePath(`${folder}/${base} ${n}.md`);
+		this.chatFile = await this.app.vault.create(path, body);
+		return this.chatFile;
+	}
+
+	async autosave(): Promise<void> {
+		if (!this.settings.autosaveChats) return;
+		try {
+			await this.writeChatFile();
+			if (this.historyOpen) this.renderHistory();
+		} catch (e) {
+			console.error('Local Copilot: autosave failed:', e);
+		}
+	}
+
+	async saveChatAndOpen(): Promise<void> {
+		if (this.history.length === 0) {
+			new Notice('Nothing to save yet.');
+			return;
+		}
+		try {
+			const file = await this.writeChatFile();
+			if (file) await this.app.workspace.getLeaf('tab').openFile(file);
+		} catch (e) {
+			new Notice(`Could not save the chat: ${e}`);
+		}
+	}
+
+	startNewChat(): void {
+		this.abortController?.abort();
+		this.history = [];
+		this.chatFile = null;
+		this.chatCreated = Date.now();
+		this.additionalContextFiles = [];
+		this.selectionContext = null;
+		this.activeNoteDismissedPath = null;
+		this.closeHistory();
+		this.renderChips();
+		this.renderEmptyState();
+		this.inputEl.focus();
+	}
+
+	// ---------- History panel ----------
+
+	toggleHistory(): void {
+		if (this.historyOpen) this.closeHistory();
+		else {
+			this.historyOpen = true;
+			this.historyPanelEl.addClass('is-open');
+			this.renderHistory();
+		}
+	}
+
+	closeHistory(): void {
+		this.historyOpen = false;
+		this.historyPanelEl.removeClass('is-open');
+		this.historyPanelEl.empty();
+	}
+
+	savedChatFiles(): TFile[] {
+		const folder = this.app.vault.getAbstractFileByPath(normalizePath(this.settings.chatSaveFolder));
+		if (!(folder instanceof TFolder)) return [];
+		return folder.children
+			.filter((f): f is TFile => f instanceof TFile && f.extension === 'md')
+			.sort((a, b) => b.stat.mtime - a.stat.mtime);
+	}
+
+	renderHistory(filter = ''): void {
+		const panel = this.historyPanelEl;
+		panel.empty();
+
+		const head = panel.createDiv({ cls: 'lc-history-head' });
+		head.createSpan({ cls: 'lc-history-title', text: 'Chats' });
+		iconButton(head, 'x', 'Close').addEventListener('click', () => this.closeHistory());
+
+		const search = panel.createEl('input', { type: 'text', cls: 'lc-history-search', attr: { placeholder: 'Search chats…' } });
+		search.value = filter;
+		const list = panel.createDiv({ cls: 'lc-history-list' });
+
+		const draw = () => {
+			list.empty();
+			const q = search.value.toLowerCase();
+			const files = this.savedChatFiles().filter((f) => f.basename.toLowerCase().includes(q));
+			if (files.length === 0) {
+				list.createDiv({
+					cls: 'lc-popup-empty',
+					text: q ? 'No chats match.' : 'No saved chats yet. Chats save themselves as you go.',
+				});
+				return;
+			}
+			let lastGroup = '';
+			for (const file of files) {
+				const group = this.dateGroup(file.stat.mtime);
+				if (group !== lastGroup) {
+					list.createDiv({ cls: 'lc-history-group', text: group });
+					lastGroup = group;
+				}
+				const row = list.createDiv({ cls: 'lc-history-item' });
+				if (this.chatFile?.path === file.path) row.addClass('is-current');
+				const text = row.createDiv({ cls: 'lc-history-item-text' });
+				text.createDiv({ cls: 'lc-history-item-title', text: file.basename.replace(/ — \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}( \d+)?$/, '') });
+				text.createDiv({ cls: 'lc-history-item-date', text: moment(file.stat.mtime).format('MMM D, HH:mm') });
+				text.addEventListener('click', () => this.loadChat(file));
+
+				const acts = row.createDiv({ cls: 'lc-history-item-actions' });
+				iconButton(acts, 'file-text', 'Open as note').addEventListener('click', (e) => {
+					e.stopPropagation();
+					this.app.workspace.getLeaf('tab').openFile(file);
+				});
+				const del = iconButton(acts, 'trash-2', 'Move to trash');
+				let armed = false;
+				del.addEventListener('click', async (e) => {
+					e.stopPropagation();
+					if (!armed) {
+						armed = true;
+						del.addClass('is-armed');
+						del.setAttr('aria-label', 'Click again to move to trash');
+						window.setTimeout(() => {
+							armed = false;
+							del.removeClass('is-armed');
+						}, 2500);
+						return;
+					}
+					await this.app.vault.trash(file, true);
+					if (this.chatFile?.path === file.path) this.chatFile = null;
+					draw();
+				});
+			}
+		};
+		search.addEventListener('input', draw);
+		draw();
+	}
+
+	dateGroup(ts: number): string {
+		const d = moment(ts);
+		if (d.isSame(moment(), 'day')) return 'Today';
+		if (d.isSame(moment().subtract(1, 'day'), 'day')) return 'Yesterday';
+		if (d.isAfter(moment().subtract(7, 'days'))) return 'This week';
+		if (d.isSame(moment(), 'year')) return d.format('MMMM');
+		return d.format('MMMM YYYY');
+	}
+
+	async loadChat(file: TFile): Promise<void> {
+		if (this.sending) return;
+		const text = await this.app.vault.read(file);
+		const parsed = parseSavedChat(text);
+		if (!parsed) {
+			new Notice('Could not read that chat. Opening it as a note instead.');
+			this.app.workspace.getLeaf('tab').openFile(file);
+			return;
+		}
+		this.history = parsed.messages;
+		this.chatCreated = parsed.created || file.stat.ctime;
+		this.chatFile = file;
+		this.additionalContextFiles = [];
+		this.selectionContext = null;
+		this.closeHistory();
+		this.renderChips();
+		this.renderAllMessages();
+		this.inputEl.focus();
+	}
 }
+
+// Reads a saved chat back: the hidden data block if it's there, otherwise the
+// "### You" / "### Assistant" headings (chats saved by older versions).
+function parseSavedChat(text: string): SavedChat | null {
+	const marker = new RegExp(`${DATA_MARKER}\\s*([A-Za-z0-9+/=]+)`).exec(text);
+	if (marker) {
+		try {
+			const data = JSON.parse(b64ToText(marker[1])) as SavedChat;
+			if (Array.isArray(data.messages)) return data;
+		} catch (e) {
+			console.error('Local Copilot: bad chat data block:', e);
+		}
+	}
+	const messages: ChatMessage[] = [];
+	let current: ChatMessage | null = null;
+	for (const line of text.split('\n')) {
+		const h = /^### (You|Assistant)\s*$/.exec(line);
+		if (h) {
+			if (current) messages.push(current);
+			current = { role: h[1] === 'You' ? 'user' : 'assistant', content: '' };
+		} else if (current) {
+			current.content += `${line}\n`;
+		}
+	}
+	if (current) messages.push(current);
+	messages.forEach((m) => (m.content = m.content.trim()));
+	return messages.length ? { version: 1, created: 0, model: '', messages } : null;
+}
+
+// ---------- Plugin ----------
 
 export default class LocalCopilotPlugin extends Plugin {
 	settings: LocalCopilotSettings = DEFAULT_SETTINGS;
+	index!: VaultIndex;
+	lastMarkdownView: MarkdownView | null = null;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
+		this.index = new VaultIndex(this);
 
 		this.registerView(VIEW_TYPE, (leaf) => new LocalCopilotView(leaf, this));
+		this.addRibbonIcon('bot', 'Open Local Copilot', () => this.activateView());
 
-		this.addRibbonIcon('bot', 'Open Local Copilot', () => {
-			this.activateView();
-		});
-
+		this.addCommand({ id: 'open-local-copilot', name: 'Open Local Copilot', callback: () => this.activateView() });
 		this.addCommand({
-			id: 'open-local-copilot',
-			name: 'Open Local Copilot',
-			callback: () => this.activateView(),
+			id: 'add-selection-to-chat',
+			name: 'Add selection to chat',
+			editorCheckCallback: (checking, editor, view) => {
+				const text = editor.getSelection();
+				if (!text.trim()) return false;
+				if (!checking) this.sendSelectionToChat(text, view.file?.basename ?? 'the note');
+				return true;
+			},
 		});
+		this.addCommand({ id: 'new-chat', name: 'New chat', callback: async () => (await this.activateView())?.startNewChat() });
+		this.addCommand({
+			id: 'toggle-vault-mode',
+			name: 'Switch between Chat and Vault mode',
+			callback: async () => {
+				const view = await this.activateView();
+				view?.setMode(this.settings.mode === 'vault' ? 'chat' : 'vault');
+			},
+		});
+
+		this.registerEvent(
+			this.app.workspace.on('editor-menu', (menu, editor, view) => {
+				const text = editor.getSelection();
+				if (!text.trim()) return;
+				menu.addItem((item) =>
+					item
+						.setTitle('Add selection to Local Copilot')
+						.setIcon('bot')
+						.onClick(() => this.sendSelectionToChat(text, view.file?.basename ?? 'the note'))
+				);
+			})
+		);
+
+		// Remember the last note editor, so "Insert at cursor" still knows where
+		// to go after you click into the chat panel.
+		this.lastMarkdownView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		this.registerEvent(
+			this.app.workspace.on('active-leaf-change', (leaf) => {
+				if (leaf?.view instanceof MarkdownView) this.lastMarkdownView = leaf.view;
+			})
+		);
 
 		this.addSettingTab(new LocalCopilotSettingTab(this.app, this));
 	}
@@ -767,7 +1629,20 @@ export default class LocalCopilotPlugin extends Plugin {
 		this.app.workspace.detachLeavesOfType(VIEW_TYPE);
 	}
 
-	async activateView(): Promise<void> {
+	getMarkdownView(): MarkdownView | null {
+		const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (active) return active;
+		const v = this.lastMarkdownView;
+		if (v && this.app.workspace.getLeavesOfType('markdown').some((l) => l.view === v)) return v;
+		return null;
+	}
+
+	async sendSelectionToChat(text: string, sourceName: string): Promise<void> {
+		const view = await this.activateView();
+		view?.addSelectionContext(text, sourceName);
+	}
+
+	async activateView(): Promise<LocalCopilotView | null> {
 		const { workspace } = this.app;
 		let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
 		if (!leaf) {
@@ -775,16 +1650,25 @@ export default class LocalCopilotPlugin extends Plugin {
 			await leaf.setViewState({ type: VIEW_TYPE, active: true });
 		}
 		workspace.revealLeaf(leaf);
+		return leaf.view instanceof LocalCopilotView ? leaf.view : null;
 	}
 
 	async loadSettings(): Promise<void> {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const data = (await this.loadData()) ?? {};
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
+		// Fresh copies, so editing prompts in settings never mutates the defaults.
+		this.settings.customPrompts = (Array.isArray(data.customPrompts) ? data.customPrompts : DEFAULT_PROMPTS).map(
+			(p: CustomPrompt) => ({ ...p })
+		);
+		this.settings.excludedFolders = Array.isArray(data.excludedFolders) ? [...data.excludedFolders] : [];
 	}
 
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
 	}
 }
+
+// ---------- Settings tab ----------
 
 class LocalCopilotSettingTab extends PluginSettingTab {
 	plugin: LocalCopilotPlugin;
@@ -796,55 +1680,211 @@ class LocalCopilotSettingTab extends PluginSettingTab {
 
 	display(): void {
 		const { containerEl } = this;
+		const s = this.plugin.settings;
+		const save = () => this.plugin.saveSettings();
 		containerEl.empty();
 
+		new Setting(containerEl).setName('Ollama').setHeading();
 		new Setting(containerEl)
-			.setName('Ollama server URL')
+			.setName('Server URL')
 			.setDesc('Where your local Ollama server is running.')
-			.addText((text) =>
-				text
+			.addText((t) =>
+				t
 					.setPlaceholder(DEFAULT_SETTINGS.ollamaUrl)
-					.setValue(this.plugin.settings.ollamaUrl)
-					.onChange(async (value) => {
-						this.plugin.settings.ollamaUrl = value.trim() || DEFAULT_SETTINGS.ollamaUrl;
-						await this.plugin.saveSettings();
+					.setValue(s.ollamaUrl)
+					.onChange(async (v) => {
+						s.ollamaUrl = v.trim() || DEFAULT_SETTINGS.ollamaUrl;
+						await save();
+					})
+			);
+		new Setting(containerEl)
+			.setName('Temperature')
+			.setDesc('Lower is steadier and more literal, higher is looser and more creative.')
+			.addSlider((sl) =>
+				sl
+					.setLimits(0, 1.5, 0.05)
+					.setValue(s.temperature)
+					.setDynamicTooltip()
+					.onChange(async (v) => {
+						s.temperature = v;
+						await save();
+					})
+			);
+		new Setting(containerEl)
+			.setName('Context window')
+			.setDesc('How many tokens the model can see at once. Bigger fits longer notes but uses more memory. 8192 suits an 8B model.')
+			.addDropdown((d) => {
+				for (const n of [4096, 8192, 16384, 32768]) d.addOption(String(n), n.toLocaleString());
+				d.setValue(String(s.contextWindow)).onChange(async (v) => {
+					s.contextWindow = Number(v);
+					await save();
+				});
+			});
+
+		new Setting(containerEl).setName('Chat').setHeading();
+		new Setting(containerEl)
+			.setName('Include the current note')
+			.setDesc('Send the note you have open along with each message. It shows as a chip you can remove.')
+			.addToggle((t) =>
+				t.setValue(s.includeActiveNote).onChange(async (v) => {
+					s.includeActiveNote = v;
+					await save();
+				})
+			);
+		new Setting(containerEl)
+			.setName('System prompt')
+			.setDesc('Sent at the start of every conversation.')
+			.addTextArea((t) => {
+				t.inputEl.rows = 4;
+				t.inputEl.addClass('lc-setting-wide');
+				t.setValue(s.systemPrompt).onChange(async (v) => {
+					s.systemPrompt = v || DEFAULT_SYSTEM_PROMPT;
+					await save();
+				});
+			});
+		new Setting(containerEl)
+			.setName('Save chats automatically')
+			.setDesc('Every chat is saved as a note after each reply, so you can pick it back up from the history panel.')
+			.addToggle((t) =>
+				t.setValue(s.autosaveChats).onChange(async (v) => {
+					s.autosaveChats = v;
+					await save();
+				})
+			);
+		new Setting(containerEl)
+			.setName('Chat folder')
+			.setDesc('Where chats are saved. Created if it doesn\'t exist. Never included in Vault mode.')
+			.addText((t) =>
+				t
+					.setPlaceholder(DEFAULT_SETTINGS.chatSaveFolder)
+					.setValue(s.chatSaveFolder)
+					.onChange(async (v) => {
+						s.chatSaveFolder = v.trim() || DEFAULT_SETTINGS.chatSaveFolder;
+						await save();
 					})
 			);
 
+		new Setting(containerEl).setName('Vault mode').setHeading();
 		new Setting(containerEl)
-			.setName('Include active note as context')
-			.setDesc('Automatically send the currently open note\'s content along with each message (shown as a dismissible chip in the chat).')
-			.addToggle((toggle) =>
-				toggle.setValue(this.plugin.settings.includeActiveNote).onChange(async (value) => {
-					this.plugin.settings.includeActiveNote = value;
-					await this.plugin.saveSettings();
+			.setName('Embedding model')
+			.setDesc('The small Ollama model that turns notes into searchable vectors. Install it once with: ollama pull nomic-embed-text')
+			.addText((t) =>
+				t
+					.setPlaceholder(DEFAULT_SETTINGS.embeddingModel)
+					.setValue(s.embeddingModel)
+					.onChange(async (v) => {
+						s.embeddingModel = v.trim() || DEFAULT_SETTINGS.embeddingModel;
+						await save();
+					})
+			);
+		new Setting(containerEl)
+			.setName('Passages per question')
+			.setDesc('How many note excerpts the model reads for each Vault-mode question.')
+			.addSlider((sl) =>
+				sl
+					.setLimits(2, 12, 1)
+					.setValue(s.vaultResults)
+					.setDynamicTooltip()
+					.onChange(async (v) => {
+						s.vaultResults = v;
+						await save();
+					})
+			);
+		new Setting(containerEl)
+			.setName('Excluded folders')
+			.setDesc('One folder per line. Notes in these folders are never indexed or searched. The chat folder is always excluded.')
+			.addTextArea((t) => {
+				t.inputEl.rows = 5;
+				t.inputEl.addClass('lc-setting-wide');
+				t.setValue(s.excludedFolders.join('\n')).onChange(async (v) => {
+					s.excludedFolders = v
+						.split('\n')
+						.map((x) => x.trim())
+						.filter(Boolean);
+					await save();
+				});
+			});
+
+		const indexSetting = new Setting(containerEl).setName('Index');
+		const describe = async () => {
+			await this.plugin.index.load();
+			const n = this.plugin.index.fileCount;
+			indexSetting.setDesc(n ? `${n} notes indexed.` : 'Not built yet. It builds itself on your first Vault-mode question.');
+		};
+		describe();
+		indexSetting
+			.addButton((b) =>
+				b
+					.setButtonText('Update now')
+					.setCta()
+					.onClick(async () => {
+						b.setDisabled(true);
+						try {
+							await this.plugin.index.update((p) => indexSetting.setDesc(`Indexing · ${p.done} of ${p.total} notes`));
+							await describe();
+						} catch (e) {
+							indexSetting.setDesc(String(e instanceof Error ? e.message : e));
+						}
+						b.setDisabled(false);
+					})
+			)
+			.addButton((b) =>
+				b.setButtonText('Delete index').onClick(async () => {
+					await this.plugin.index.clear();
+					await describe();
 				})
 			);
 
-		new Setting(containerEl)
-			.setName('System prompt')
-			.setDesc('Sent as the system message on every conversation.')
-			.addTextArea((text) => {
-				text.inputEl.rows = 4;
-				text
-					.setValue(this.plugin.settings.systemPrompt)
-					.onChange(async (value) => {
-						this.plugin.settings.systemPrompt = value || DEFAULT_SYSTEM_PROMPT;
-						await this.plugin.saveSettings();
+		new Setting(containerEl).setName('Prompts').setHeading();
+		containerEl.createEl('p', {
+			cls: 'setting-item-description',
+			text: 'Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is).',
+		});
+		s.customPrompts.forEach((p, i) => {
+			const row = new Setting(containerEl).setClass('lc-prompt-setting');
+			row.addText((t) =>
+				t
+					.setPlaceholder('Name')
+					.setValue(p.name)
+					.onChange(async (v) => {
+						p.name = v;
+						await save();
+					})
+			);
+			row.addTextArea((t) => {
+				t.inputEl.rows = 2;
+				t.setPlaceholder('Prompt')
+					.setValue(p.prompt)
+					.onChange(async (v) => {
+						p.prompt = v;
+						await save();
 					});
 			});
-
-		new Setting(containerEl)
-			.setName('Save chats to folder')
-			.setDesc('Where the 💾 button saves the current conversation as a note. Created automatically if it doesn\'t exist.')
-			.addText((text) =>
-				text
-					.setPlaceholder(DEFAULT_SETTINGS.chatSaveFolder)
-					.setValue(this.plugin.settings.chatSaveFolder)
-					.onChange(async (value) => {
-						this.plugin.settings.chatSaveFolder = value.trim() || DEFAULT_SETTINGS.chatSaveFolder;
-						await this.plugin.saveSettings();
+			row.addExtraButton((b) =>
+				b
+					.setIcon('trash-2')
+					.setTooltip('Delete prompt')
+					.onClick(async () => {
+						s.customPrompts.splice(i, 1);
+						await save();
+						this.display();
 					})
+			);
+		});
+		new Setting(containerEl)
+			.addButton((b) =>
+				b.setButtonText('Add prompt').onClick(async () => {
+					s.customPrompts.push({ name: 'New prompt', prompt: '' });
+					await save();
+					this.display();
+				})
+			)
+			.addButton((b) =>
+				b.setButtonText('Restore defaults').onClick(async () => {
+					s.customPrompts = DEFAULT_PROMPTS.map((p) => ({ ...p }));
+					await save();
+					this.display();
+				})
 			);
 	}
 }
