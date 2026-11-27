@@ -463,6 +463,19 @@
 	border-style: dashed;
 }
 
+.lc-chip-add {
+	padding-right: 8px;
+	color: var(--text-faint);
+	background: transparent;
+	border-style: dashed;
+	cursor: pointer;
+}
+
+.lc-chip-add:hover {
+	color: var(--text-normal);
+	background: var(--background-modifier-hover);
+}
+
 .lc-chip-icon,
 .lc-chip-dismiss {
 	display: flex;

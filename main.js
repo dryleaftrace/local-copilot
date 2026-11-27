@@ -379,6 +379,9 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     this.availableModels = [];
     this.additionalContextFiles = [];
     this.activeNoteDismissedPath = null;
+    // Set when you add the current note by hand, so it follows whatever note
+    // is open even with "Include the current note" off in settings.
+    this.activeNoteRequested = false;
     this.selectionContext = null;
     this.popupKind = null;
     this.popupStartIndex = -1;
@@ -521,11 +524,31 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     }
   }
   // ---------- Context chips ----------
+  // The note open in the editor, even while the chat panel has focus.
+  get currentNote() {
+    var _a, _b, _c;
+    const f = (_c = (_b = this.app.workspace.getActiveFile()) != null ? _b : (_a = this.plugin.getMarkdownView()) == null ? void 0 : _a.file) != null ? _c : null;
+    return f instanceof import_obsidian.TFile && f.extension === "md" ? f : null;
+  }
   get activeNoteInContext() {
-    const f = this.app.workspace.getActiveFile();
-    if (f instanceof import_obsidian.TFile && this.settings.includeActiveNote && f.path !== this.activeNoteDismissedPath)
+    const f = this.currentNote;
+    if (f && (this.settings.includeActiveNote || this.activeNoteRequested) && f.path !== this.activeNoteDismissedPath)
       return f;
     return null;
+  }
+  // Puts the open note back in the chat: undoes a dismissed chip, or turns
+  // it on for this chat if the setting is off. It then follows the open note.
+  addActiveNote() {
+    const f = this.currentNote;
+    if (!f) {
+      new import_obsidian.Notice("Open a note first.");
+      return false;
+    }
+    this.activeNoteRequested = true;
+    this.activeNoteDismissedPath = null;
+    this.additionalContextFiles = this.additionalContextFiles.filter((x) => x.path !== f.path);
+    this.renderChips();
+    return true;
   }
   renderChips() {
     if (!this.chipsEl)
@@ -537,6 +560,17 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
         this.activeNoteDismissedPath = active.path;
         this.renderChips();
       }, true);
+    } else {
+      const open = this.currentNote;
+      if (open && !this.additionalContextFiles.some((f) => f.path === open.path)) {
+        const add = this.chipsEl.createDiv({ cls: "lc-chip lc-chip-add", attr: { "aria-label": "Add the current note to the chat" } });
+        icon(add.createSpan({ cls: "lc-chip-icon" }), "plus");
+        add.createSpan({ cls: "lc-chip-label", text: open.basename });
+        add.addEventListener("click", () => {
+          this.addActiveNote();
+          this.inputEl.focus();
+        });
+      }
     }
     for (const file of this.additionalContextFiles) {
       this.renderChip("file-text", file.basename, file.path, () => {
@@ -654,16 +688,32 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
   }
   noteItems(query) {
     const q = query.toLowerCase();
-    return this.app.vault.getMarkdownFiles().filter((f) => f.basename.toLowerCase().includes(q)).sort((a, b) => {
+    const items = [];
+    const open = this.currentNote;
+    if (open && !this.activeNoteInContext && (!q || "current note".includes(q) || open.basename.toLowerCase().includes(q))) {
+      items.push({
+        icon: "file-check",
+        label: `Current note \xB7 ${open.basename}`,
+        detail: "Follows whichever note you have open",
+        onSelect: () => {
+          this.removeTrigger();
+          this.closePopup();
+          this.addActiveNote();
+          this.autoResizeInput();
+          this.inputEl.focus();
+        }
+      });
+    }
+    return items.concat(this.app.vault.getMarkdownFiles().filter((f) => f.basename.toLowerCase().includes(q)).sort((a, b) => {
       const aStarts = a.basename.toLowerCase().startsWith(q) ? 0 : 1;
       const bStarts = b.basename.toLowerCase().startsWith(q) ? 0 : 1;
       return aStarts - bStarts || b.stat.mtime - a.stat.mtime;
-    }).slice(0, 8).map((f) => ({
+    }).filter((f) => f.path !== (open == null ? void 0 : open.path)).slice(0, 8).map((f) => ({
       icon: "file-text",
       label: f.basename,
       detail: f.parent && f.parent.path !== "/" ? f.parent.path : void 0,
       onSelect: () => this.selectNote(f)
-    }));
+    })));
   }
   openNotePicker() {
     this.popupKind = "picker";
@@ -766,6 +816,11 @@ ${rest}` : p.prompt;
     this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length);
   }
   resolvePlaceholders(text) {
+    var _a;
+    if (/\{activenote\}/i.test(text) && (this.activeNoteInContext || this.addActiveNote())) {
+      const name = (_a = this.activeNoteInContext) == null ? void 0 : _a.basename;
+      text = text.replace(/\{activenote\}/gi, name ? `the note "${name}"` : "the current note");
+    }
     if (!text.includes("{selection}"))
       return text;
     const target = this.selectionContext ? "the selected text" : this.activeNoteInContext ? `the note "${this.activeNoteInContext.basename}"` : "this";
@@ -1226,6 +1281,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     this.additionalContextFiles = [];
     this.selectionContext = null;
     this.activeNoteDismissedPath = null;
+    this.activeNoteRequested = false;
     this.closeHistory();
     this.renderChips();
     this.renderEmptyState();
@@ -1409,6 +1465,15 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
       return (_a = await this.activateView()) == null ? void 0 : _a.startNewChat();
     } });
     this.addCommand({
+      id: "add-active-note",
+      name: "Add the current note to the chat",
+      callback: async () => {
+        const view = await this.activateView();
+        if (view == null ? void 0 : view.addActiveNote())
+          view.inputEl.focus();
+      }
+    });
+    this.addCommand({
       id: "toggle-vault-mode",
       name: "Switch between Chat and Vault mode",
       callback: async () => {
@@ -1583,7 +1648,7 @@ var LocalCopilotSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("Prompts").setHeading();
     containerEl.createEl("p", {
       cls: "setting-item-description",
-      text: "Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is)."
+      text: "Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is). {activeNote} brings in the note you have open."
     });
     s.customPrompts.forEach((p, i) => {
       const row = new import_obsidian.Setting(containerEl).setClass("lc-prompt-setting");

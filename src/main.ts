@@ -496,6 +496,9 @@ class LocalCopilotView extends ItemView {
 
 	additionalContextFiles: TFile[] = [];
 	activeNoteDismissedPath: string | null = null;
+	// Set when you add the current note by hand, so it follows whatever note
+	// is open even with "Include the current note" off in settings.
+	activeNoteRequested = false;
 	selectionContext: SelectionContext | null = null;
 
 	popupKind: PopupKind | null = null;
@@ -680,10 +683,31 @@ class LocalCopilotView extends ItemView {
 
 	// ---------- Context chips ----------
 
+	// The note open in the editor, even while the chat panel has focus.
+	get currentNote(): TFile | null {
+		const f = this.app.workspace.getActiveFile() ?? this.plugin.getMarkdownView()?.file ?? null;
+		return f instanceof TFile && f.extension === 'md' ? f : null;
+	}
+
 	get activeNoteInContext(): TFile | null {
-		const f = this.app.workspace.getActiveFile();
-		if (f instanceof TFile && this.settings.includeActiveNote && f.path !== this.activeNoteDismissedPath) return f;
+		const f = this.currentNote;
+		if (f && (this.settings.includeActiveNote || this.activeNoteRequested) && f.path !== this.activeNoteDismissedPath) return f;
 		return null;
+	}
+
+	// Puts the open note back in the chat: undoes a dismissed chip, or turns
+	// it on for this chat if the setting is off. It then follows the open note.
+	addActiveNote(): boolean {
+		const f = this.currentNote;
+		if (!f) {
+			new Notice('Open a note first.');
+			return false;
+		}
+		this.activeNoteRequested = true;
+		this.activeNoteDismissedPath = null;
+		this.additionalContextFiles = this.additionalContextFiles.filter((x) => x.path !== f.path);
+		this.renderChips();
+		return true;
 	}
 
 	renderChips(): void {
@@ -696,6 +720,17 @@ class LocalCopilotView extends ItemView {
 				this.activeNoteDismissedPath = active.path;
 				this.renderChips();
 			}, true);
+		} else {
+			const open = this.currentNote;
+			if (open && !this.additionalContextFiles.some((f) => f.path === open.path)) {
+				const add = this.chipsEl.createDiv({ cls: 'lc-chip lc-chip-add', attr: { 'aria-label': 'Add the current note to the chat' } });
+				icon(add.createSpan({ cls: 'lc-chip-icon' }), 'plus');
+				add.createSpan({ cls: 'lc-chip-label', text: open.basename });
+				add.addEventListener('click', () => {
+					this.addActiveNote();
+					this.inputEl.focus();
+				});
+			}
 		}
 		for (const file of this.additionalContextFiles) {
 			this.renderChip('file-text', file.basename, file.path, () => {
@@ -821,7 +856,24 @@ class LocalCopilotView extends ItemView {
 
 	noteItems(query: string): PopupItem[] {
 		const q = query.toLowerCase();
-		return this.app.vault
+		const items: PopupItem[] = [];
+		// The open note comes first, so you never have to search for it.
+		const open = this.currentNote;
+		if (open && !this.activeNoteInContext && (!q || 'current note'.includes(q) || open.basename.toLowerCase().includes(q))) {
+			items.push({
+				icon: 'file-check',
+				label: `Current note · ${open.basename}`,
+				detail: 'Follows whichever note you have open',
+				onSelect: () => {
+					this.removeTrigger();
+					this.closePopup();
+					this.addActiveNote();
+					this.autoResizeInput();
+					this.inputEl.focus();
+				},
+			});
+		}
+		return items.concat(this.app.vault
 			.getMarkdownFiles()
 			.filter((f) => f.basename.toLowerCase().includes(q))
 			.sort((a, b) => {
@@ -829,13 +881,14 @@ class LocalCopilotView extends ItemView {
 				const bStarts = b.basename.toLowerCase().startsWith(q) ? 0 : 1;
 				return aStarts - bStarts || b.stat.mtime - a.stat.mtime;
 			})
+			.filter((f) => f.path !== open?.path) // shown above, or already in the chat
 			.slice(0, 8)
 			.map((f) => ({
 				icon: 'file-text',
 				label: f.basename,
 				detail: f.parent && f.parent.path !== '/' ? f.parent.path : undefined,
 				onSelect: () => this.selectNote(f),
-			}));
+			})));
 	}
 
 	openNotePicker(): void {
@@ -937,6 +990,11 @@ class LocalCopilotView extends ItemView {
 	}
 
 	resolvePlaceholders(text: string): string {
+		// {activeNote}, as in the API Copilot: brings the open note in and names it.
+		if (/\{activenote\}/i.test(text) && (this.activeNoteInContext || this.addActiveNote())) {
+			const name = this.activeNoteInContext?.basename;
+			text = text.replace(/\{activenote\}/gi, name ? `the note "${name}"` : 'the current note');
+		}
 		if (!text.includes('{selection}')) return text;
 		const target = this.selectionContext
 			? 'the selected text'
@@ -1410,6 +1468,7 @@ class LocalCopilotView extends ItemView {
 		this.additionalContextFiles = [];
 		this.selectionContext = null;
 		this.activeNoteDismissedPath = null;
+		this.activeNoteRequested = false;
 		this.closeHistory();
 		this.renderChips();
 		this.renderEmptyState();
@@ -1591,6 +1650,15 @@ export default class LocalCopilotPlugin extends Plugin {
 			},
 		});
 		this.addCommand({ id: 'new-chat', name: 'New chat', callback: async () => (await this.activateView())?.startNewChat() });
+		this.addCommand({
+			id: 'add-active-note',
+			name: 'Add the current note to the chat',
+			callback: async () => {
+				// Capture the note before the panel takes focus.
+				const view = await this.activateView();
+				if (view?.addActiveNote()) view.inputEl.focus();
+			},
+		});
 		this.addCommand({
 			id: 'toggle-vault-mode',
 			name: 'Switch between Chat and Vault mode',
@@ -1838,7 +1906,7 @@ class LocalCopilotSettingTab extends PluginSettingTab {
 		new Setting(containerEl).setName('Prompts').setHeading();
 		containerEl.createEl('p', {
 			cls: 'setting-item-description',
-			text: 'Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is).',
+			text: 'Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is). {activeNote} brings in the note you have open.',
 		});
 		s.customPrompts.forEach((p, i) => {
 			const row = new Setting(containerEl).setClass('lc-prompt-setting');
