@@ -1,10 +1,10 @@
 /* ---------- Layout ---------- */
 
-.lc-container {
+.workspace-leaf-content[data-type="comes-view"] > .view-content.lc-container {
 	display: flex;
 	flex-direction: column;
 	height: 100%;
-	padding: 0 !important;
+	padding: 0;
 	overflow: hidden;
 }
 
@@ -47,23 +47,23 @@
 	gap: 2px;
 }
 
-.lc-icon-btn {
+.lc-container .lc-icon-btn {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	padding: var(--size-2-2) !important;
-	background: transparent !important;
-	box-shadow: none !important;
-	border: none !important;
+	padding: var(--size-2-2);
+	background: transparent;
+	box-shadow: none;
+	border: none;
 	color: var(--text-muted);
 	border-radius: var(--radius-s);
 	cursor: pointer;
 	height: auto;
 }
 
-.lc-icon-btn:hover {
+.lc-container .lc-icon-btn:hover {
 	color: var(--text-normal);
-	background: var(--background-modifier-hover) !important;
+	background: var(--background-modifier-hover);
 }
 
 .lc-icon-btn svg {
@@ -381,25 +381,25 @@
 	margin-top: var(--size-4-3);
 }
 
-.lc-suggestion {
+.lc-container .lc-suggestion {
 	display: inline-flex;
 	align-items: center;
 	gap: 6px;
-	padding: var(--size-2-3) var(--size-4-3) !important;
+	padding: var(--size-2-3) var(--size-4-3);
 	font-size: var(--font-ui-smaller);
 	color: var(--text-muted);
-	background: transparent !important;
-	border: 1px solid var(--background-modifier-border) !important;
-	box-shadow: none !important;
-	border-radius: 999px !important;
+	background: transparent;
+	border: 1px solid var(--background-modifier-border);
+	box-shadow: none;
+	border-radius: 999px;
 	cursor: pointer;
 	height: auto;
 }
 
-.lc-suggestion:hover {
+.lc-container .lc-suggestion:hover {
 	color: var(--text-normal);
-	border-color: var(--text-accent) !important;
-	background: var(--background-modifier-hover) !important;
+	border-color: var(--text-accent);
+	background: var(--background-modifier-hover);
 }
 
 .lc-suggestion-icon {
@@ -511,19 +511,20 @@
 	background: var(--background-modifier-hover);
 }
 
-.lc-input {
+.lc-container .lc-input {
+	height: var(--lc-input-height, auto);
 	display: block;
 	width: 100%;
 	min-height: 40px;
 	max-height: 220px;
 	resize: none;
-	padding: var(--size-2-2) var(--size-4-1) !important;
+	padding: var(--size-2-2) var(--size-4-1);
 	font-family: inherit;
 	font-size: var(--font-ui-small);
 	line-height: 1.5;
-	background: transparent !important;
-	border: none !important;
-	box-shadow: none !important;
+	background: transparent;
+	border: none;
+	box-shadow: none;
 }
 
 .lc-toolbar {
@@ -550,21 +551,21 @@
 	border-radius: 999px;
 }
 
-.lc-mode-btn {
-	padding: 2px var(--size-4-2) !important;
+.lc-container .lc-mode-btn {
+	padding: 2px var(--size-4-2);
 	height: auto;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-muted);
-	background: transparent !important;
-	border: none !important;
-	box-shadow: none !important;
-	border-radius: 999px !important;
+	background: transparent;
+	border: none;
+	box-shadow: none;
+	border-radius: 999px;
 	cursor: pointer;
 }
 
-.lc-mode-btn.is-active {
+.lc-container .lc-mode-btn.is-active {
 	color: var(--text-on-accent);
-	background: var(--interactive-accent) !important;
+	background: var(--interactive-accent);
 }
 
 .lc-model-wrap {
@@ -589,19 +590,19 @@
 	border-color: var(--background-modifier-border);
 }
 
-.lc-send-btn {
+.lc-container .lc-send-btn {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	flex-shrink: 0;
 	width: 30px;
 	height: 30px;
-	padding: 0 !important;
-	border-radius: 50% !important;
-	color: var(--text-on-accent) !important;
-	background: var(--interactive-accent) !important;
-	border: none !important;
-	box-shadow: none !important;
+	padding: 0;
+	border-radius: 50%;
+	color: var(--text-on-accent);
+	background: var(--interactive-accent);
+	border: none;
+	box-shadow: none;
 	cursor: pointer;
 	transition: transform 0.1s ease, filter 0.1s ease;
 }
@@ -647,16 +648,16 @@
 	display: flex;
 }
 
-.lc-popup-search {
+.lc-container .lc-popup-search {
 	width: 100%;
 	flex-shrink: 0;
-	padding: var(--size-4-2) var(--size-4-3) !important;
+	padding: var(--size-4-2) var(--size-4-3);
 	font-size: var(--font-ui-small);
-	border: none !important;
-	border-bottom: 1px solid var(--background-modifier-border) !important;
-	border-radius: 0 !important;
-	box-shadow: none !important;
-	background: transparent !important;
+	border: none;
+	border-bottom: 1px solid var(--background-modifier-border);
+	border-radius: 0;
+	box-shadow: none;
+	background: transparent;
 }
 
 .lc-popup-list {
@@ -816,8 +817,8 @@
 	height: 14px;
 }
 
-.lc-icon-btn.is-armed {
-	color: var(--text-error) !important;
+.lc-container .lc-icon-btn.is-armed {
+	color: var(--text-error);
 }
 
 /* ---------- Settings ---------- */

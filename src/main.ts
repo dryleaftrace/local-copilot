@@ -13,6 +13,7 @@ import {
 	WorkspaceLeaf,
 	moment,
 	normalizePath,
+	requestUrl,
 	setIcon,
 } from 'obsidian';
 
@@ -165,16 +166,31 @@ function iconButton(parent: HTMLElement, iconName: string, label: string, cls = 
 }
 
 function isAbortError(e: unknown): boolean {
-	return e instanceof DOMException ? e.name === 'AbortError' : (e as any)?.name === 'AbortError';
+	if (e instanceof DOMException) return e.name === 'AbortError';
+	return typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'AbortError';
 }
 
 // ---------- Ollama ----------
 
+// The parts of Ollama's replies this plugin reads.
+interface OllamaTags {
+	models?: { name: string }[];
+}
+interface OllamaChatChunk {
+	error?: string;
+	message?: { content?: string };
+}
+interface OllamaEmbedReply {
+	embeddings?: number[][];
+}
+
+// The model list and embeddings go through Obsidian's requestUrl. Chat
+// replies use fetch, because only fetch can stream a reply as it's written.
 async function fetchOllamaModels(baseUrl: string): Promise<string[]> {
-	const res = await fetch(`${baseUrl}/api/tags`);
-	if (!res.ok) throw new Error(`Ollama error (${res.status})`);
-	const data = await res.json();
-	return (data.models ?? []).map((m: any) => m.name as string);
+	const res = await requestUrl({ url: `${baseUrl}/api/tags`, throw: false });
+	if (res.status >= 400) throw new Error(`Ollama error (${res.status})`);
+	const data = res.json as OllamaTags;
+	return (data.models ?? []).map((m) => m.name);
 }
 
 // Streams an Ollama /api/chat response (newline-delimited JSON chunks),
@@ -214,7 +230,7 @@ async function streamOllamaChat(
 		buffer = lines.pop() ?? '';
 		for (const line of lines) {
 			if (!line.trim()) continue;
-			const obj = JSON.parse(line);
+			const obj = JSON.parse(line) as OllamaChatChunk;
 			if (obj.error) throw new Error(obj.error);
 			if (obj.message?.content) {
 				full += obj.message.content;
@@ -226,18 +242,15 @@ async function streamOllamaChat(
 }
 
 async function ollamaEmbed(baseUrl: string, model: string, inputs: string[]): Promise<number[][]> {
-	const res = await fetch(`${baseUrl}/api/embed`, {
+	const res = await requestUrl({
+		url: `${baseUrl}/api/embed`,
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		contentType: 'application/json',
 		body: JSON.stringify({ model, input: inputs, truncate: true }),
+		throw: false,
 	});
-	if (!res.ok) {
-		let detail = '';
-		try {
-			detail = await res.text();
-		} catch {
-			// ignore
-		}
+	if (res.status >= 400) {
+		const detail = res.text ?? '';
 		if (res.status === 404 || /not found/i.test(detail)) {
 			throw new Error(
 				`The embedding model "${model}" isn't installed. In Terminal run: ollama pull ${model}`
@@ -245,7 +258,7 @@ async function ollamaEmbed(baseUrl: string, model: string, inputs: string[]): Pr
 		}
 		throw new Error(`Ollama embedding error (${res.status})${detail ? ` — ${detail}` : ''}`);
 	}
-	const data = await res.json();
+	const data = res.json as OllamaEmbedReply;
 	return data.embeddings ?? [];
 }
 
@@ -558,7 +571,7 @@ class LocalCopilotView extends ItemView {
 		iconButton(actions, 'square-pen', 'New chat').addEventListener('click', () => this.startNewChat());
 		iconButton(actions, 'history', 'Chat history').addEventListener('click', () => this.toggleHistory());
 		iconButton(actions, 'file-down', 'Save chat as a note and open it').addEventListener('click', () =>
-			this.saveChatAndOpen()
+			void this.saveChatAndOpen()
 		);
 
 		// Body: messages + history panel overlay
@@ -597,21 +610,24 @@ class LocalCopilotView extends ItemView {
 				text: mode === 'chat' ? 'Chat' : 'Vault',
 				attr: { 'aria-label': mode === 'chat' ? 'Chat with the model' : 'Answer from your whole vault' },
 			});
-			btn.addEventListener('click', () => this.setMode(mode));
+			btn.addEventListener('click', () => void this.setMode(mode));
 			this.modeButtons[mode] = btn;
 		});
 
 		const modelWrap = left.createDiv({ cls: 'lc-model-wrap' });
 		this.modelSelectEl = modelWrap.createEl('select', { cls: 'lc-model-select' });
-		this.modelSelectEl.addEventListener('change', async () => {
+		this.modelSelectEl.addEventListener('change', () => void (async () => {
 			this.settings.model = this.modelSelectEl.value;
 			await this.plugin.saveSettings();
 			if (this.history.length === 0) this.renderEmptyState();
-		});
+		})());
 
 		this.sendBtn = toolbar.createEl('button', { cls: 'lc-send-btn', attr: { 'aria-label': 'Send' } });
 		setIcon(this.sendBtn, 'arrow-up');
-		this.sendBtn.addEventListener('click', () => (this.sending ? this.stopGenerating() : this.handleSend()));
+		this.sendBtn.addEventListener('click', () => {
+			if (this.sending) this.stopGenerating();
+			else void this.handleSend();
+		});
 
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.renderChips()));
 		this.registerEvent(this.app.workspace.on('file-open', () => this.renderChips()));
@@ -619,7 +635,7 @@ class LocalCopilotView extends ItemView {
 		this.refreshModeButtons();
 		this.renderChips();
 		this.renderEmptyState();
-		this.loadModelList();
+		void this.loadModelList();
 		this.inputEl.focus();
 	}
 
@@ -665,7 +681,7 @@ class LocalCopilotView extends ItemView {
 
 		if (this.settings.mode === 'vault') {
 			const status = wrap.createDiv({ cls: 'lc-index-status' });
-			this.plugin.index.load().then(() => {
+			void this.plugin.index.load().then(() => {
 				const n = this.plugin.index.fileCount;
 				status.setText(
 					n > 0
@@ -812,7 +828,7 @@ class LocalCopilotView extends ItemView {
 		}
 		if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 			e.preventDefault();
-			this.handleSend();
+			void this.handleSend();
 		}
 	}
 
@@ -1043,7 +1059,7 @@ class LocalCopilotView extends ItemView {
 	// opened before Ollama finished starting.
 	startOllamaPolling(): void {
 		if (this.ollamaPollTimer) return;
-		this.ollamaPollTimer = window.setInterval(() => this.loadModelList(), 5000);
+		this.ollamaPollTimer = window.setInterval(() => void this.loadModelList(), 5000);
 	}
 
 	stopOllamaPolling(): void {
@@ -1056,8 +1072,9 @@ class LocalCopilotView extends ItemView {
 	// ---------- Sending ----------
 
 	autoResizeInput(): void {
-		this.inputEl.style.height = 'auto';
-		this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 220)}px`;
+		// Shrink to fit first, so the box can get smaller as well as bigger.
+		this.inputEl.setCssProps({ '--lc-input-height': 'auto' });
+		this.inputEl.setCssProps({ '--lc-input-height': `${Math.min(this.inputEl.scrollHeight, 220)}px` });
 	}
 
 	setSending(sending: boolean): void {
@@ -1134,7 +1151,7 @@ class LocalCopilotView extends ItemView {
 					if (now - lastRender < 60) return; // light throttle so streaming doesn't thrash the DOM
 					lastRender = now;
 					content.empty();
-					MarkdownRenderer.render(this.app, text, content, '', this);
+					void MarkdownRenderer.render(this.app, text, content, '', this);
 					this.scrollToBottom(true);
 				}
 			);
@@ -1258,7 +1275,7 @@ class LocalCopilotView extends ItemView {
 		const el = this.messagesEl.createDiv({ cls: `lc-msg lc-msg-${msg.role}` });
 		el.dataset.msgIndex = String(index);
 		const content = el.createDiv({ cls: 'lc-msg-content markdown-rendered' });
-		MarkdownRenderer.render(this.app, msg.content, content, '', this);
+		void MarkdownRenderer.render(this.app, msg.content, content, '', this);
 
 		if (msg.role === 'assistant') {
 			if (msg.stopped) el.createDiv({ cls: 'lc-stopped', text: 'Stopped' });
@@ -1272,7 +1289,7 @@ class LocalCopilotView extends ItemView {
 					link.prepend(link.lastChild as Node);
 					link.addEventListener('click', (e) => {
 						e.preventDefault();
-						this.app.workspace.openLinkText(path, '', e.metaKey || e.ctrlKey);
+						void this.app.workspace.openLinkText(path, '', e.metaKey || e.ctrlKey);
 					});
 				}
 			}
@@ -1284,7 +1301,7 @@ class LocalCopilotView extends ItemView {
 		const actions = el.createDiv({ cls: 'lc-msg-actions' });
 
 		const copy = iconButton(actions, 'copy', 'Copy');
-		copy.addEventListener('click', async () => {
+		copy.addEventListener('click', () => void (async () => {
 			await navigator.clipboard.writeText(this.history[index]?.content ?? '');
 			copy.empty();
 			setIcon(copy, 'check');
@@ -1292,7 +1309,7 @@ class LocalCopilotView extends ItemView {
 				copy.empty();
 				setIcon(copy, 'copy');
 			}, 1200);
-		});
+		})());
 
 		if (role === 'user') {
 			iconButton(actions, 'pencil', 'Edit and resend').addEventListener('click', () => this.beginEdit(el, index));
@@ -1304,15 +1321,15 @@ class LocalCopilotView extends ItemView {
 		iconButton(actions, 'replace', 'Replace selection').addEventListener('click', () =>
 			this.insertIntoNote(index, 'replace')
 		);
-		iconButton(actions, 'refresh-cw', 'Regenerate').addEventListener('click', () => this.regenerate(index));
+		iconButton(actions, 'refresh-cw', 'Regenerate').addEventListener('click', () => void this.regenerate(index));
 	}
 
 	handleMessageLinkClick(e: MouseEvent): void {
-		const a = (e.target as HTMLElement).closest('a.internal-link') as HTMLAnchorElement | null;
+		const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('a.internal-link');
 		if (!a) return;
 		e.preventDefault();
 		const target = a.dataset.href ?? a.getAttribute('href') ?? '';
-		if (target) this.app.workspace.openLinkText(target, '', e.metaKey || e.ctrlKey);
+		if (target) void this.app.workspace.openLinkText(target, '', e.metaKey || e.ctrlKey);
 	}
 
 	// ---------- Insert into note ----------
@@ -1359,11 +1376,11 @@ class LocalCopilotView extends ItemView {
 		const save = controls.createEl('button', { cls: 'mod-cta', text: 'Save & resend' });
 
 		cancel.addEventListener('click', () => this.renderAllMessages());
-		save.addEventListener('click', () => this.commitEdit(index, textarea.value.trim()));
+		save.addEventListener('click', () => void this.commitEdit(index, textarea.value.trim()));
 		textarea.addEventListener('keydown', (e) => {
 			if (e.key === 'Enter' && !e.shiftKey) {
 				e.preventDefault();
-				this.commitEdit(index, textarea.value.trim());
+				void this.commitEdit(index, textarea.value.trim());
 			} else if (e.key === 'Escape') {
 				this.renderAllMessages();
 			}
@@ -1538,16 +1555,16 @@ class LocalCopilotView extends ItemView {
 				const text = row.createDiv({ cls: 'lc-history-item-text' });
 				text.createDiv({ cls: 'lc-history-item-title', text: file.basename.replace(/ — \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}( \d+)?$/, '') });
 				text.createDiv({ cls: 'lc-history-item-date', text: moment(file.stat.mtime).format('MMM D, HH:mm') });
-				text.addEventListener('click', () => this.loadChat(file));
+				text.addEventListener('click', () => void this.loadChat(file));
 
 				const acts = row.createDiv({ cls: 'lc-history-item-actions' });
 				iconButton(acts, 'file-text', 'Open as note').addEventListener('click', (e) => {
 					e.stopPropagation();
-					this.app.workspace.getLeaf('tab').openFile(file);
+					void this.app.workspace.getLeaf('tab').openFile(file);
 				});
 				const del = iconButton(acts, 'trash-2', 'Move to trash');
 				let armed = false;
-				del.addEventListener('click', async (e) => {
+				del.addEventListener('click', (e) => void (async () => {
 					e.stopPropagation();
 					if (!armed) {
 						armed = true;
@@ -1559,10 +1576,10 @@ class LocalCopilotView extends ItemView {
 						}, 2500);
 						return;
 					}
-					await this.app.vault.trash(file, true);
+					await this.app.fileManager.trashFile(file);
 					if (this.chatFile?.path === file.path) this.chatFile = null;
 					draw();
-				});
+				})());
 			}
 		};
 		search.addEventListener('input', draw);
@@ -1584,7 +1601,7 @@ class LocalCopilotView extends ItemView {
 		const parsed = parseSavedChat(text);
 		if (!parsed) {
 			new Notice('Could not read that chat. Opening it as a note instead.');
-			this.app.workspace.getLeaf('tab').openFile(file);
+			void this.app.workspace.getLeaf('tab').openFile(file);
 			return;
 		}
 		this.history = parsed.messages;
@@ -1648,7 +1665,7 @@ export default class LocalCopilotPlugin extends Plugin {
 			editorCheckCallback: (checking, editor, view) => {
 				const text = editor.getSelection();
 				if (!text.trim()) return false;
-				if (!checking) this.sendSelectionToChat(text, view.file?.basename ?? 'the note');
+				if (!checking) void this.sendSelectionToChat(text, view.file?.basename ?? 'the note');
 				return true;
 			},
 		});
@@ -1667,7 +1684,7 @@ export default class LocalCopilotPlugin extends Plugin {
 			name: 'Switch between Chat and Vault mode',
 			callback: async () => {
 				const view = await this.activateView();
-				view?.setMode(this.settings.mode === 'vault' ? 'chat' : 'vault');
+				void view?.setMode(this.settings.mode === 'vault' ? 'chat' : 'vault');
 			},
 		});
 
@@ -1716,16 +1733,16 @@ export default class LocalCopilotPlugin extends Plugin {
 			leaf = workspace.getRightLeaf(false)!;
 			await leaf.setViewState({ type: VIEW_TYPE, active: true });
 		}
-		workspace.revealLeaf(leaf);
+		await workspace.revealLeaf(leaf);
 		return leaf.view instanceof LocalCopilotView ? leaf.view : null;
 	}
 
 	async loadSettings(): Promise<void> {
-		const data = (await this.loadData()) ?? {};
+		const data = ((await this.loadData()) ?? {}) as Partial<LocalCopilotSettings>;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
 		// Fresh copies, so editing prompts in settings never mutates the defaults.
 		this.settings.customPrompts = (Array.isArray(data.customPrompts) ? data.customPrompts : DEFAULT_PROMPTS).map(
-			(p: CustomPrompt) => ({ ...p })
+			(p) => ({ ...p })
 		);
 		this.settings.excludedFolders = Array.isArray(data.excludedFolders) ? [...data.excludedFolders] : [];
 	}
@@ -1771,7 +1788,7 @@ class LocalCopilotSettingTab extends PluginSettingTab {
 				sl
 					.setLimits(0, 1.5, 0.05)
 					.setValue(s.temperature)
-					.setDynamicTooltip()
+					
 					.onChange(async (v) => {
 						s.temperature = v;
 						await save();
@@ -1851,7 +1868,7 @@ class LocalCopilotSettingTab extends PluginSettingTab {
 				sl
 					.setLimits(2, 12, 1)
 					.setValue(s.vaultResults)
-					.setDynamicTooltip()
+					
 					.onChange(async (v) => {
 						s.vaultResults = v;
 						await save();
@@ -1878,7 +1895,7 @@ class LocalCopilotSettingTab extends PluginSettingTab {
 			const n = this.plugin.index.fileCount;
 			indexSetting.setDesc(n ? `${n} notes indexed.` : 'Not built yet. It builds itself on your first Vault-mode question.');
 		};
-		describe();
+		void describe();
 		indexSetting
 			.addButton((b) =>
 				b

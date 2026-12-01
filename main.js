@@ -111,14 +111,16 @@ function iconButton(parent, iconName, label, cls = "") {
   return btn;
 }
 function isAbortError(e) {
-  return e instanceof DOMException ? e.name === "AbortError" : (e == null ? void 0 : e.name) === "AbortError";
+  if (e instanceof DOMException)
+    return e.name === "AbortError";
+  return typeof e === "object" && e !== null && e.name === "AbortError";
 }
 async function fetchOllamaModels(baseUrl) {
   var _a;
-  const res = await fetch(`${baseUrl}/api/tags`);
-  if (!res.ok)
+  const res = await (0, import_obsidian.requestUrl)({ url: `${baseUrl}/api/tags`, throw: false });
+  if (res.status >= 400)
     throw new Error(`Ollama error (${res.status})`);
-  const data = await res.json();
+  const data = res.json;
   return ((_a = data.models) != null ? _a : []).map((m) => m.name);
 }
 async function streamOllamaChat(baseUrl, body, signal, onChunk) {
@@ -163,18 +165,16 @@ async function streamOllamaChat(baseUrl, body, signal, onChunk) {
   return full;
 }
 async function ollamaEmbed(baseUrl, model, inputs) {
-  var _a;
-  const res = await fetch(`${baseUrl}/api/embed`, {
+  var _a, _b;
+  const res = await (0, import_obsidian.requestUrl)({
+    url: `${baseUrl}/api/embed`,
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model, input: inputs, truncate: true })
+    contentType: "application/json",
+    body: JSON.stringify({ model, input: inputs, truncate: true }),
+    throw: false
   });
-  if (!res.ok) {
-    let detail = "";
-    try {
-      detail = await res.text();
-    } catch (e) {
-    }
+  if (res.status >= 400) {
+    const detail = (_a = res.text) != null ? _a : "";
     if (res.status === 404 || /not found/i.test(detail)) {
       throw new Error(
         `The embedding model "${model}" isn't installed. In Terminal run: ollama pull ${model}`
@@ -182,8 +182,8 @@ async function ollamaEmbed(baseUrl, model, inputs) {
     }
     throw new Error(`Ollama embedding error (${res.status})${detail ? ` \u2014 ${detail}` : ""}`);
   }
-  const data = await res.json();
-  return (_a = data.embeddings) != null ? _a : [];
+  const data = res.json;
+  return (_b = data.embeddings) != null ? _b : [];
 }
 function chunkMarkdown(raw) {
   const text = raw.replace(/^---\n[\s\S]*?\n---\n?/, "").replace(/%%[\s\S]*?%%/g, "");
@@ -418,7 +418,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     iconButton(actions, "history", "Chat history").addEventListener("click", () => this.toggleHistory());
     iconButton(actions, "file-down", "Save chat as a note and open it").addEventListener(
       "click",
-      () => this.saveChatAndOpen()
+      () => void this.saveChatAndOpen()
     );
     const body = container.createDiv({ cls: "lc-body" });
     this.messagesEl = body.createDiv({ cls: "lc-messages" });
@@ -452,26 +452,31 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
         text: mode === "chat" ? "Chat" : "Vault",
         attr: { "aria-label": mode === "chat" ? "Chat with the model" : "Answer from your whole vault" }
       });
-      btn.addEventListener("click", () => this.setMode(mode));
+      btn.addEventListener("click", () => void this.setMode(mode));
       this.modeButtons[mode] = btn;
     });
     const modelWrap = left.createDiv({ cls: "lc-model-wrap" });
     this.modelSelectEl = modelWrap.createEl("select", { cls: "lc-model-select" });
-    this.modelSelectEl.addEventListener("change", async () => {
+    this.modelSelectEl.addEventListener("change", () => void (async () => {
       this.settings.model = this.modelSelectEl.value;
       await this.plugin.saveSettings();
       if (this.history.length === 0)
         this.renderEmptyState();
-    });
+    })());
     this.sendBtn = toolbar.createEl("button", { cls: "lc-send-btn", attr: { "aria-label": "Send" } });
     (0, import_obsidian.setIcon)(this.sendBtn, "arrow-up");
-    this.sendBtn.addEventListener("click", () => this.sending ? this.stopGenerating() : this.handleSend());
+    this.sendBtn.addEventListener("click", () => {
+      if (this.sending)
+        this.stopGenerating();
+      else
+        void this.handleSend();
+    });
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.renderChips()));
     this.registerEvent(this.app.workspace.on("file-open", () => this.renderChips()));
     this.refreshModeButtons();
     this.renderChips();
     this.renderEmptyState();
-    this.loadModelList();
+    void this.loadModelList();
     this.inputEl.focus();
   }
   async onClose() {
@@ -509,7 +514,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     });
     if (this.settings.mode === "vault") {
       const status = wrap.createDiv({ cls: "lc-index-status" });
-      this.plugin.index.load().then(() => {
+      void this.plugin.index.load().then(() => {
         const n = this.plugin.index.fileCount;
         status.setText(
           n > 0 ? `${n} notes indexed. New and changed notes are picked up automatically.` : "Not indexed yet. The first question builds the index, which can take a few minutes."
@@ -649,7 +654,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      this.handleSend();
+      void this.handleSend();
     }
   }
   updateInlinePopup() {
@@ -864,7 +869,7 @@ ${rest}` : p.prompt;
   startOllamaPolling() {
     if (this.ollamaPollTimer)
       return;
-    this.ollamaPollTimer = window.setInterval(() => this.loadModelList(), 5e3);
+    this.ollamaPollTimer = window.setInterval(() => void this.loadModelList(), 5e3);
   }
   stopOllamaPolling() {
     if (this.ollamaPollTimer) {
@@ -874,8 +879,8 @@ ${rest}` : p.prompt;
   }
   // ---------- Sending ----------
   autoResizeInput() {
-    this.inputEl.style.height = "auto";
-    this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 220)}px`;
+    this.inputEl.setCssProps({ "--lc-input-height": "auto" });
+    this.inputEl.setCssProps({ "--lc-input-height": `${Math.min(this.inputEl.scrollHeight, 220)}px` });
   }
   setSending(sending) {
     this.sending = sending;
@@ -946,7 +951,7 @@ ${rest}` : p.prompt;
             return;
           lastRender = now;
           content.empty();
-          import_obsidian.MarkdownRenderer.render(this.app, text, content, "", this);
+          void import_obsidian.MarkdownRenderer.render(this.app, text, content, "", this);
           this.scrollToBottom(true);
         }
       );
@@ -1076,7 +1081,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const el = this.messagesEl.createDiv({ cls: `lc-msg lc-msg-${msg.role}` });
     el.dataset.msgIndex = String(index);
     const content = el.createDiv({ cls: "lc-msg-content markdown-rendered" });
-    import_obsidian.MarkdownRenderer.render(this.app, msg.content, content, "", this);
+    void import_obsidian.MarkdownRenderer.render(this.app, msg.content, content, "", this);
     if (msg.role === "assistant") {
       if (msg.stopped)
         el.createDiv({ cls: "lc-stopped", text: "Stopped" });
@@ -1090,7 +1095,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
           link.prepend(link.lastChild);
           link.addEventListener("click", (e) => {
             e.preventDefault();
-            this.app.workspace.openLinkText(path, "", e.metaKey || e.ctrlKey);
+            void this.app.workspace.openLinkText(path, "", e.metaKey || e.ctrlKey);
           });
         }
       }
@@ -1100,7 +1105,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
   addMessageActions(el, index, role) {
     const actions = el.createDiv({ cls: "lc-msg-actions" });
     const copy = iconButton(actions, "copy", "Copy");
-    copy.addEventListener("click", async () => {
+    copy.addEventListener("click", () => void (async () => {
       var _a, _b;
       await navigator.clipboard.writeText((_b = (_a = this.history[index]) == null ? void 0 : _a.content) != null ? _b : "");
       copy.empty();
@@ -1109,7 +1114,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
         copy.empty();
         (0, import_obsidian.setIcon)(copy, "copy");
       }, 1200);
-    });
+    })());
     if (role === "user") {
       iconButton(actions, "pencil", "Edit and resend").addEventListener("click", () => this.beginEdit(el, index));
       return;
@@ -1122,7 +1127,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
       "click",
       () => this.insertIntoNote(index, "replace")
     );
-    iconButton(actions, "refresh-cw", "Regenerate").addEventListener("click", () => this.regenerate(index));
+    iconButton(actions, "refresh-cw", "Regenerate").addEventListener("click", () => void this.regenerate(index));
   }
   handleMessageLinkClick(e) {
     var _a, _b;
@@ -1132,7 +1137,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     e.preventDefault();
     const target = (_b = (_a = a.dataset.href) != null ? _a : a.getAttribute("href")) != null ? _b : "";
     if (target)
-      this.app.workspace.openLinkText(target, "", e.metaKey || e.ctrlKey);
+      void this.app.workspace.openLinkText(target, "", e.metaKey || e.ctrlKey);
   }
   // ---------- Insert into note ----------
   insertIntoNote(index, how) {
@@ -1176,11 +1181,11 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const cancel = controls.createEl("button", { text: "Cancel" });
     const save = controls.createEl("button", { cls: "mod-cta", text: "Save & resend" });
     cancel.addEventListener("click", () => this.renderAllMessages());
-    save.addEventListener("click", () => this.commitEdit(index, textarea.value.trim()));
+    save.addEventListener("click", () => void this.commitEdit(index, textarea.value.trim()));
     textarea.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        this.commitEdit(index, textarea.value.trim());
+        void this.commitEdit(index, textarea.value.trim());
       } else if (e.key === "Escape") {
         this.renderAllMessages();
       }
@@ -1343,15 +1348,15 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
         const text = row.createDiv({ cls: "lc-history-item-text" });
         text.createDiv({ cls: "lc-history-item-title", text: file.basename.replace(/ — \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}( \d+)?$/, "") });
         text.createDiv({ cls: "lc-history-item-date", text: (0, import_obsidian.moment)(file.stat.mtime).format("MMM D, HH:mm") });
-        text.addEventListener("click", () => this.loadChat(file));
+        text.addEventListener("click", () => void this.loadChat(file));
         const acts = row.createDiv({ cls: "lc-history-item-actions" });
         iconButton(acts, "file-text", "Open as note").addEventListener("click", (e) => {
           e.stopPropagation();
-          this.app.workspace.getLeaf("tab").openFile(file);
+          void this.app.workspace.getLeaf("tab").openFile(file);
         });
         const del = iconButton(acts, "trash-2", "Move to trash");
         let armed = false;
-        del.addEventListener("click", async (e) => {
+        del.addEventListener("click", (e) => void (async () => {
           var _a2;
           e.stopPropagation();
           if (!armed) {
@@ -1364,11 +1369,11 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
             }, 2500);
             return;
           }
-          await this.app.vault.trash(file, true);
+          await this.app.fileManager.trashFile(file);
           if (((_a2 = this.chatFile) == null ? void 0 : _a2.path) === file.path)
             this.chatFile = null;
           draw();
-        });
+        })());
       }
     };
     search.addEventListener("input", draw);
@@ -1393,7 +1398,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const parsed = parseSavedChat(text);
     if (!parsed) {
       new import_obsidian.Notice("Could not read that chat. Opening it as a note instead.");
-      this.app.workspace.getLeaf("tab").openFile(file);
+      void this.app.workspace.getLeaf("tab").openFile(file);
       return;
     }
     this.history = parsed.messages;
@@ -1457,7 +1462,7 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
         if (!text.trim())
           return false;
         if (!checking)
-          this.sendSelectionToChat(text, (_b = (_a = view.file) == null ? void 0 : _a.basename) != null ? _b : "the note");
+          void this.sendSelectionToChat(text, (_b = (_a = view.file) == null ? void 0 : _a.basename) != null ? _b : "the note");
         return true;
       }
     });
@@ -1479,7 +1484,7 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
       name: "Switch between Chat and Vault mode",
       callback: async () => {
         const view = await this.activateView();
-        view == null ? void 0 : view.setMode(this.settings.mode === "vault" ? "chat" : "vault");
+        void (view == null ? void 0 : view.setMode(this.settings.mode === "vault" ? "chat" : "vault"));
       }
     });
     this.registerEvent(
@@ -1524,7 +1529,7 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
       leaf = workspace.getRightLeaf(false);
       await leaf.setViewState({ type: VIEW_TYPE, active: true });
     }
-    workspace.revealLeaf(leaf);
+    await workspace.revealLeaf(leaf);
     return leaf.view instanceof LocalCopilotView ? leaf.view : null;
   }
   async loadSettings() {
@@ -1558,7 +1563,7 @@ var LocalCopilotSettingTab = class extends import_obsidian.PluginSettingTab {
       })
     );
     new import_obsidian.Setting(containerEl).setName("Temperature").setDesc("Lower is steadier and more literal, higher is looser and more creative.").addSlider(
-      (sl) => sl.setLimits(0, 1.5, 0.05).setValue(s.temperature).setDynamicTooltip().onChange(async (v) => {
+      (sl) => sl.setLimits(0, 1.5, 0.05).setValue(s.temperature).onChange(async (v) => {
         s.temperature = v;
         await save();
       })
@@ -1606,7 +1611,7 @@ var LocalCopilotSettingTab = class extends import_obsidian.PluginSettingTab {
       })
     );
     new import_obsidian.Setting(containerEl).setName("Passages per question").setDesc("How many note excerpts the model reads for each Vault-mode question.").addSlider(
-      (sl) => sl.setLimits(2, 12, 1).setValue(s.vaultResults).setDynamicTooltip().onChange(async (v) => {
+      (sl) => sl.setLimits(2, 12, 1).setValue(s.vaultResults).onChange(async (v) => {
         s.vaultResults = v;
         await save();
       })
@@ -1625,7 +1630,7 @@ var LocalCopilotSettingTab = class extends import_obsidian.PluginSettingTab {
       const n = this.plugin.index.fileCount;
       indexSetting.setDesc(n ? `${n} notes indexed.` : "Not built yet. It builds itself on your first Vault-mode question.");
     };
-    describe();
+    void describe();
     indexSetting.addButton(
       (b) => b.setButtonText("Update now").setCta().onClick(async () => {
         b.setDisabled(true);
