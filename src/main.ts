@@ -16,8 +16,11 @@ import {
 	setIcon,
 } from 'obsidian';
 
-const VIEW_TYPE = 'local-copilot-view';
-const DATA_MARKER = 'local-copilot-data:';
+const VIEW_TYPE = 'comes-view';
+// Saved chats end with a hidden block holding the chat as data. Chats saved
+// before the rename to Comes use the old marker, which is still read.
+const DATA_MARKER = 'comes-data:';
+const OLD_DATA_MARKER = 'local-copilot-data:';
 const DEFAULT_SYSTEM_PROMPT =
 	'You are a helpful assistant running locally via Ollama inside Obsidian. Answer concisely. Use Markdown formatting.';
 const VAULT_INSTRUCTIONS =
@@ -68,7 +71,7 @@ const DEFAULT_SETTINGS: LocalCopilotSettings = {
 	model: '',
 	systemPrompt: DEFAULT_SYSTEM_PROMPT,
 	includeActiveNote: true,
-	chatSaveFolder: 'Local Copilot Chats',
+	chatSaveFolder: 'Comes chats',
 	autosaveChats: true,
 	temperature: 0.7,
 	contextWindow: 8192,
@@ -346,7 +349,7 @@ class VaultIndex {
 				if (parsed.version === 1) this.stored = parsed;
 			}
 		} catch (e) {
-			console.error('Local Copilot: could not read the vault index, starting fresh:', e);
+			console.error('Comes:could not read the vault index, starting fresh:', e);
 			this.stored = null;
 		}
 		this.rebuildChunkCache();
@@ -529,7 +532,7 @@ class LocalCopilotView extends ItemView {
 	}
 
 	getDisplayText(): string {
-		return 'Local Copilot';
+		return 'Comes';
 	}
 
 	getIcon(): string {
@@ -550,7 +553,7 @@ class LocalCopilotView extends ItemView {
 		const header = container.createDiv({ cls: 'lc-header' });
 		const brand = header.createDiv({ cls: 'lc-brand' });
 		icon(brand.createSpan({ cls: 'lc-brand-icon' }), 'bot');
-		brand.createSpan({ cls: 'lc-title', text: 'Local Copilot' });
+		brand.createSpan({ cls: 'lc-title', text: 'Comes' });
 		const actions = header.createDiv({ cls: 'lc-header-actions' });
 		iconButton(actions, 'square-pen', 'New chat').addEventListener('click', () => this.startNewChat());
 		iconButton(actions, 'history', 'Chat history').addEventListener('click', () => this.toggleHistory());
@@ -656,8 +659,8 @@ class LocalCopilotView extends ItemView {
 			cls: 'lc-empty-sub',
 			text:
 				this.settings.mode === 'vault'
-					? `Finds the notes that answer your question and hands them to ${model}. Nothing leaves this Mac.`
-					: `Running ${model} through Ollama. Nothing leaves this Mac.`,
+					? `Finds the notes that answer your question and hands them to ${model}. Nothing leaves this computer.`
+					: `Running ${model} through Ollama. Nothing leaves this computer.`,
 		});
 
 		if (this.settings.mode === 'vault') {
@@ -1031,7 +1034,7 @@ class LocalCopilotView extends ItemView {
 			this.modelSelectEl.empty();
 			this.modelSelectEl.createEl('option', { text: 'Ollama offline' });
 			this.composerEl.addClass('lc-offline');
-			console.error('Local Copilot: could not load model list:', e);
+			console.error('Comes:could not load model list:', e);
 			this.startOllamaPolling();
 		}
 	}
@@ -1075,7 +1078,7 @@ class LocalCopilotView extends ItemView {
 
 		if (!this.settings.model || !this.availableModels.includes(this.settings.model)) await this.loadModelList();
 		if (!this.settings.model) {
-			new Notice('Local Copilot: no model available. Is Ollama running?');
+			new Notice('Comes:no model available. Is Ollama running?');
 			return;
 		}
 
@@ -1146,7 +1149,7 @@ class LocalCopilotView extends ItemView {
 					return;
 				}
 			} else {
-				console.error('Local Copilot: send failed:', e);
+				console.error('Comes:send failed:', e);
 				msgEl.empty();
 				msgEl.removeClass('is-pending');
 				msgEl.addClass('lc-msg-error');
@@ -1406,7 +1409,7 @@ class LocalCopilotView extends ItemView {
 		const lines = [
 			`# ${title}`,
 			'',
-			`*Local Copilot · ${this.settings.model || 'unknown model'} · ${moment(this.chatCreated).format('YYYY-MM-DD HH:mm')}*`,
+			`*Comes · ${this.settings.model || 'unknown model'} · ${moment(this.chatCreated).format('YYYY-MM-DD HH:mm')}*`,
 			'',
 		];
 		for (const m of this.history) {
@@ -1443,7 +1446,7 @@ class LocalCopilotView extends ItemView {
 			await this.writeChatFile();
 			if (this.historyOpen) this.renderHistory();
 		} catch (e) {
-			console.error('Local Copilot: autosave failed:', e);
+			console.error('Comes:autosave failed:', e);
 		}
 	}
 
@@ -1599,13 +1602,13 @@ class LocalCopilotView extends ItemView {
 // Reads a saved chat back: the hidden data block if it's there, otherwise the
 // "### You" / "### Assistant" headings (chats saved by older versions).
 function parseSavedChat(text: string): SavedChat | null {
-	const marker = new RegExp(`${DATA_MARKER}\\s*([A-Za-z0-9+/=]+)`).exec(text);
+	const marker = new RegExp(`(?:${DATA_MARKER}|${OLD_DATA_MARKER})\\s*([A-Za-z0-9+/=]+)`).exec(text);
 	if (marker) {
 		try {
 			const data = JSON.parse(b64ToText(marker[1])) as SavedChat;
 			if (Array.isArray(data.messages)) return data;
 		} catch (e) {
-			console.error('Local Copilot: bad chat data block:', e);
+			console.error('Comes:bad chat data block:', e);
 		}
 	}
 	const messages: ChatMessage[] = [];
@@ -1636,9 +1639,9 @@ export default class LocalCopilotPlugin extends Plugin {
 		this.index = new VaultIndex(this);
 
 		this.registerView(VIEW_TYPE, (leaf) => new LocalCopilotView(leaf, this));
-		this.addRibbonIcon('bot', 'Open Local Copilot', () => this.activateView());
+		this.addRibbonIcon('bot', 'Open Comes', () => this.activateView());
 
-		this.addCommand({ id: 'open-local-copilot', name: 'Open Local Copilot', callback: () => this.activateView() });
+		this.addCommand({ id: 'open-chat', name: 'Open chat', callback: () => this.activateView() });
 		this.addCommand({
 			id: 'add-selection-to-chat',
 			name: 'Add selection to chat',
@@ -1674,7 +1677,7 @@ export default class LocalCopilotPlugin extends Plugin {
 				if (!text.trim()) return;
 				menu.addItem((item) =>
 					item
-						.setTitle('Add selection to Local Copilot')
+						.setTitle('Add selection to Comes')
 						.setIcon('bot')
 						.onClick(() => this.sendSelectionToChat(text, view.file?.basename ?? 'the note'))
 				);
@@ -1691,10 +1694,6 @@ export default class LocalCopilotPlugin extends Plugin {
 		);
 
 		this.addSettingTab(new LocalCopilotSettingTab(this.app, this));
-	}
-
-	onunload(): void {
-		this.app.workspace.detachLeavesOfType(VIEW_TYPE);
 	}
 
 	getMarkdownView(): MarkdownView | null {

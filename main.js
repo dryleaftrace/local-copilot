@@ -1,4 +1,4 @@
-/* local-copilot — built from src/main.ts, do not edit main.js by hand */
+/* comes — built from src/main.ts, do not edit main.js by hand */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -24,8 +24,9 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
-var VIEW_TYPE = "local-copilot-view";
-var DATA_MARKER = "local-copilot-data:";
+var VIEW_TYPE = "comes-view";
+var DATA_MARKER = "comes-data:";
+var OLD_DATA_MARKER = "local-copilot-data:";
 var DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant running locally via Ollama inside Obsidian. Answer concisely. Use Markdown formatting.";
 var VAULT_INSTRUCTIONS = "Answer the question using the excerpts from the user's notes below. When you use a note, cite it as a wikilink, e.g. [[Note name]]. If the excerpts don't contain the answer, say so plainly instead of guessing.";
 var DEFAULT_PROMPTS = [
@@ -46,7 +47,7 @@ var DEFAULT_SETTINGS = {
   model: "",
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   includeActiveNote: true,
-  chatSaveFolder: "Local Copilot Chats",
+  chatSaveFolder: "Comes chats",
   autosaveChats: true,
   temperature: 0.7,
   contextWindow: 8192,
@@ -249,7 +250,7 @@ var VaultIndex = class {
           this.stored = parsed;
       }
     } catch (e) {
-      console.error("Local Copilot: could not read the vault index, starting fresh:", e);
+      console.error("Comes:could not read the vault index, starting fresh:", e);
       this.stored = null;
     }
     this.rebuildChunkCache();
@@ -395,7 +396,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     return VIEW_TYPE;
   }
   getDisplayText() {
-    return "Local Copilot";
+    return "Comes";
   }
   getIcon() {
     return "bot";
@@ -411,7 +412,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     const header = container.createDiv({ cls: "lc-header" });
     const brand = header.createDiv({ cls: "lc-brand" });
     icon(brand.createSpan({ cls: "lc-brand-icon" }), "bot");
-    brand.createSpan({ cls: "lc-title", text: "Local Copilot" });
+    brand.createSpan({ cls: "lc-title", text: "Comes" });
     const actions = header.createDiv({ cls: "lc-header-actions" });
     iconButton(actions, "square-pen", "New chat").addEventListener("click", () => this.startNewChat());
     iconButton(actions, "history", "Chat history").addEventListener("click", () => this.toggleHistory());
@@ -504,7 +505,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     const model = this.settings.model || "your local model";
     wrap.createDiv({
       cls: "lc-empty-sub",
-      text: this.settings.mode === "vault" ? `Finds the notes that answer your question and hands them to ${model}. Nothing leaves this Mac.` : `Running ${model} through Ollama. Nothing leaves this Mac.`
+      text: this.settings.mode === "vault" ? `Finds the notes that answer your question and hands them to ${model}. Nothing leaves this computer.` : `Running ${model} through Ollama. Nothing leaves this computer.`
     });
     if (this.settings.mode === "vault") {
       const status = wrap.createDiv({ cls: "lc-index-status" });
@@ -854,7 +855,7 @@ ${rest}` : p.prompt;
       this.modelSelectEl.empty();
       this.modelSelectEl.createEl("option", { text: "Ollama offline" });
       this.composerEl.addClass("lc-offline");
-      console.error("Local Copilot: could not load model list:", e);
+      console.error("Comes:could not load model list:", e);
       this.startOllamaPolling();
     }
   }
@@ -894,7 +895,7 @@ ${rest}` : p.prompt;
     if (!this.settings.model || !this.availableModels.includes(this.settings.model))
       await this.loadModelList();
     if (!this.settings.model) {
-      new import_obsidian.Notice("Local Copilot: no model available. Is Ollama running?");
+      new import_obsidian.Notice("Comes:no model available. Is Ollama running?");
       return;
     }
     this.inputEl.value = "";
@@ -960,7 +961,7 @@ ${rest}` : p.prompt;
           return;
         }
       } else {
-        console.error("Local Copilot: send failed:", e);
+        console.error("Comes:send failed:", e);
         msgEl.empty();
         msgEl.removeClass("is-pending");
         msgEl.addClass("lc-msg-error");
@@ -1216,7 +1217,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const lines = [
       `# ${title}`,
       "",
-      `*Local Copilot \xB7 ${this.settings.model || "unknown model"} \xB7 ${(0, import_obsidian.moment)(this.chatCreated).format("YYYY-MM-DD HH:mm")}*`,
+      `*Comes \xB7 ${this.settings.model || "unknown model"} \xB7 ${(0, import_obsidian.moment)(this.chatCreated).format("YYYY-MM-DD HH:mm")}*`,
       ""
     ];
     for (const m of this.history) {
@@ -1256,7 +1257,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
       if (this.historyOpen)
         this.renderHistory();
     } catch (e) {
-      console.error("Local Copilot: autosave failed:", e);
+      console.error("Comes:autosave failed:", e);
     }
   }
   async saveChatAndOpen() {
@@ -1407,14 +1408,14 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
   }
 };
 function parseSavedChat(text) {
-  const marker = new RegExp(`${DATA_MARKER}\\s*([A-Za-z0-9+/=]+)`).exec(text);
+  const marker = new RegExp(`(?:${DATA_MARKER}|${OLD_DATA_MARKER})\\s*([A-Za-z0-9+/=]+)`).exec(text);
   if (marker) {
     try {
       const data = JSON.parse(b64ToText(marker[1]));
       if (Array.isArray(data.messages))
         return data;
     } catch (e) {
-      console.error("Local Copilot: bad chat data block:", e);
+      console.error("Comes:bad chat data block:", e);
     }
   }
   const messages = [];
@@ -1445,8 +1446,8 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
     await this.loadSettings();
     this.index = new VaultIndex(this);
     this.registerView(VIEW_TYPE, (leaf) => new LocalCopilotView(leaf, this));
-    this.addRibbonIcon("bot", "Open Local Copilot", () => this.activateView());
-    this.addCommand({ id: "open-local-copilot", name: "Open Local Copilot", callback: () => this.activateView() });
+    this.addRibbonIcon("bot", "Open Comes", () => this.activateView());
+    this.addCommand({ id: "open-chat", name: "Open chat", callback: () => this.activateView() });
     this.addCommand({
       id: "add-selection-to-chat",
       name: "Add selection to chat",
@@ -1487,7 +1488,7 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
         if (!text.trim())
           return;
         menu.addItem(
-          (item) => item.setTitle("Add selection to Local Copilot").setIcon("bot").onClick(() => {
+          (item) => item.setTitle("Add selection to Comes").setIcon("bot").onClick(() => {
             var _a, _b;
             return this.sendSelectionToChat(text, (_b = (_a = view.file) == null ? void 0 : _a.basename) != null ? _b : "the note");
           })
@@ -1502,9 +1503,6 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
       })
     );
     this.addSettingTab(new LocalCopilotSettingTab(this.app, this));
-  }
-  onunload() {
-    this.app.workspace.detachLeavesOfType(VIEW_TYPE);
   }
   getMarkdownView() {
     const active = this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView);

@@ -1,6 +1,8 @@
-# Local Copilot
+# Comes
 
-A Copilot-style chat sidebar for Obsidian that talks directly to your local [Ollama](https://ollama.com) models. No cloud API, no account, nothing leaves your machine.
+*Comes* is Latin for "companion": in Rome, the one who travelled beside you.
+
+A chat sidebar for Obsidian that talks directly to your local [Ollama](https://ollama.com) models. No cloud API, no account, nothing leaves your machine.
 
 ## Features
 
@@ -18,16 +20,14 @@ A Copilot-style chat sidebar for Obsidian that talks directly to your local [Oll
 - [Ollama](https://ollama.com) installed and running (`ollama serve`, or the Ollama menu-bar app), with at least one chat model pulled, e.g. `ollama pull llama3.1`.
 - For Vault mode, an embedding model: `ollama pull nomic-embed-text`.
 
-## Installation
+## Install by hand
 
-1. Clone or download this repo into your vault's `.obsidian/plugins/local-copilot/` folder.
-2. Run `npm install && npm run build` to produce `main.js` (or use the one committed here).
-3. Enable **Local Copilot** under Settings → Community plugins.
+Copy `main.js`, `manifest.json` and `styles.css` from the latest release into `<your vault>/.obsidian/plugins/comes/`, then turn on Comes in **Settings → Community plugins**.
 
 ## Settings
 
 - **Ollama**: server URL (default `http://localhost:11434`), temperature, and context window (default 8,192 tokens; Ollama's own default is smaller and cuts long notes off).
-- **Chat**: include the current note, system prompt, autosave chats, chat folder (default `Local Copilot Chats`).
+- **Chat**: include the current note, system prompt, autosave chats, chat folder (default `Comes chats`).
 - **Vault mode**: embedding model (default `nomic-embed-text`), passages per question, **excluded folders** (never indexed or searched; the chat folder is always excluded), and index controls (*Update now*, *Delete index*).
 - **Prompts**: your `/` prompts.
 
@@ -35,10 +35,15 @@ The vault index is stored in the plugin folder as `vault-index.json` and is git-
 
 ## Commands
 
-- Open Local Copilot
-- Add selection to chat
-- New chat
-- Switch between Chat and Vault mode
+- **Comes: Open chat**
+- **Comes: Add selection to chat** (also in the editor's right-click menu)
+- **Comes: Add the current note to the chat**
+- **Comes: New chat**
+- **Comes: Switch between Chat and Vault mode**
+
+## License
+
+MIT
 
 ## Development
 

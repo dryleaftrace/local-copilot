@@ -1,7 +1,7 @@
 {
-  "name": "local-copilot",
-  "version": "0.2.0",
-  "description": "A Copilot-style chat sidebar that talks to your local Ollama models, with the current note auto-included as context.",
+  "name": "comes",
+  "version": "0.3.0",
+  "description": "Chat with your local Ollama models in a sidebar, with your notes as context. Nothing leaves your computer.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs watch",
