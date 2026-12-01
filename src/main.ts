@@ -14,8 +14,11 @@ import {
 	moment as obsidianMoment,
 	normalizePath,
 	requestUrl,
+	requireApiVersion,
 	setIcon,
 } from 'obsidian';
+import type { SettingDefinitionItem } from 'obsidian';
+import { renderDefinitions } from './settings-compat';
 
 // Obsidian bundles moment.js. Its types live in a package Comes doesn't list
 // (the directory's checker bans listing moment), so the few methods used here
@@ -1773,213 +1776,289 @@ class LocalCopilotSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
-	display(): void {
-		const { containerEl } = this;
+	// Obsidian 1.13+ draws the tab from these and lists them in settings search.
+	getSettingDefinitions(): SettingDefinitionItem[] {
 		const s = this.plugin.settings;
 		const save = () => this.plugin.saveSettings();
-		containerEl.empty();
+		return [
+			{
+				type: 'group',
+				heading: 'Ollama',
+				items: [
+					{
+						name: 'Server URL',
+						desc: 'Where your local Ollama server is running.',
+						aliases: ['ollama', 'address', 'host', 'port'],
+						render: (setting) => {
+							setting.addText((t) =>
+								t
+									.setPlaceholder(DEFAULT_SETTINGS.ollamaUrl)
+									.setValue(s.ollamaUrl)
+									.onChange(async (v) => {
+										s.ollamaUrl = v.trim() || DEFAULT_SETTINGS.ollamaUrl;
+										await save();
+									})
+							);
+						},
+					},
+					{
+						name: 'Temperature',
+						desc: 'Lower is steadier and more literal, higher is looser and more creative.',
+						aliases: ['creativity', 'randomness'],
+						render: (setting) => {
+							setting.addSlider((sl) =>
+								sl
+									.setLimits(0, 1.5, 0.05)
+									.setValue(s.temperature)
+									.onChange(async (v) => {
+										s.temperature = v;
+										await save();
+									})
+							);
+						},
+					},
+					{
+						name: 'Context window',
+						desc: 'How many tokens the model can see at once. Bigger fits longer notes but uses more memory. 8192 suits an 8B model.',
+						aliases: ['tokens', 'memory'],
+						render: (setting) => {
+							setting.addDropdown((d) => {
+								for (const n of [4096, 8192, 16384, 32768]) d.addOption(String(n), n.toLocaleString());
+								d.setValue(String(s.contextWindow)).onChange(async (v) => {
+									s.contextWindow = Number(v);
+									await save();
+								});
+							});
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Chat',
+				items: [
+					{
+						name: 'Include the current note',
+						desc: 'Send the note you have open along with each message. It shows as a chip you can remove.',
+						aliases: ['active note', 'context'],
+						render: (setting) => {
+							setting.addToggle((t) =>
+								t.setValue(s.includeActiveNote).onChange(async (v) => {
+									s.includeActiveNote = v;
+									await save();
+								})
+							);
+						},
+					},
+					{
+						name: 'System prompt',
+						desc: 'Sent at the start of every conversation.',
+						aliases: ['instructions', 'persona'],
+						render: (setting) => {
+							setting.addTextArea((t) => {
+								t.inputEl.rows = 4;
+								t.inputEl.addClass('lc-setting-wide');
+								t.setValue(s.systemPrompt).onChange(async (v) => {
+									s.systemPrompt = v || DEFAULT_SYSTEM_PROMPT;
+									await save();
+								});
+							});
+						},
+					},
+					{
+						name: 'Save chats automatically',
+						desc: 'Every chat is saved as a note after each reply, so you can pick it back up from the history panel.',
+						aliases: ['autosave', 'history'],
+						render: (setting) => {
+							setting.addToggle((t) =>
+								t.setValue(s.autosaveChats).onChange(async (v) => {
+									s.autosaveChats = v;
+									await save();
+								})
+							);
+						},
+					},
+					{
+						name: 'Chat folder',
+						desc: 'Where chats are saved. Created if it doesn\'t exist. Never included in Vault mode.',
+						aliases: ['history', 'folder'],
+						render: (setting) => {
+							setting.addText((t) =>
+								t
+									.setPlaceholder(DEFAULT_SETTINGS.chatSaveFolder)
+									.setValue(s.chatSaveFolder)
+									.onChange(async (v) => {
+										s.chatSaveFolder = v.trim() || DEFAULT_SETTINGS.chatSaveFolder;
+										await save();
+									})
+							);
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Vault mode',
+				items: [
+					{
+						name: 'Embedding model',
+						desc: 'The small Ollama model that turns notes into searchable vectors. Install it once with: ollama pull nomic-embed-text',
+						aliases: ['embeddings', 'nomic', 'search'],
+						render: (setting) => {
+							setting.addText((t) =>
+								t
+									.setPlaceholder(DEFAULT_SETTINGS.embeddingModel)
+									.setValue(s.embeddingModel)
+									.onChange(async (v) => {
+										s.embeddingModel = v.trim() || DEFAULT_SETTINGS.embeddingModel;
+										await save();
+									})
+							);
+						},
+					},
+					{
+						name: 'Passages per question',
+						desc: 'How many note excerpts the model reads for each Vault-mode question.',
+						aliases: ['results', 'excerpts'],
+						render: (setting) => {
+							setting.addSlider((sl) =>
+								sl
+									.setLimits(2, 12, 1)
+									.setValue(s.vaultResults)
+									.onChange(async (v) => {
+										s.vaultResults = v;
+										await save();
+									})
+							);
+						},
+					},
+					{
+						name: 'Excluded folders',
+						desc: 'One folder per line. Notes in these folders are never indexed or searched. The chat folder is always excluded.',
+						aliases: ['private', 'ignore', 'exclude'],
+						render: (setting) => {
+							setting.addTextArea((t) => {
+								t.inputEl.rows = 5;
+								t.inputEl.addClass('lc-setting-wide');
+								t.setValue(s.excludedFolders.join('\n')).onChange(async (v) => {
+									s.excludedFolders = v
+										.split('\n')
+										.map((x) => x.trim())
+										.filter(Boolean);
+									await save();
+								});
+							});
+						},
+					},
+					{
+						name: 'Index',
+						desc: 'Checking…',
+						aliases: ['rebuild', 'reindex', 'update'],
+						render: (setting) => {
+							const describe = async () => {
+								await this.plugin.index.load();
+								const n = this.plugin.index.fileCount;
+								setting.setDesc(n ? `${n} notes indexed.` : 'Not built yet. It builds itself on your first Vault-mode question.');
+							};
+							void describe();
+							setting
+								.addButton((b) =>
+									b
+										.setButtonText('Update now')
+										.setCta()
+										.onClick(async () => {
+											b.setDisabled(true);
+											try {
+												await this.plugin.index.update((p) => setting.setDesc(`Indexing · ${p.done} of ${p.total} notes`));
+												await describe();
+											} catch (e) {
+												setting.setDesc(String(e instanceof Error ? e.message : e));
+											}
+											b.setDisabled(false);
+										})
+								)
+								.addButton((b) =>
+									b.setButtonText('Delete index').onClick(async () => {
+										await this.plugin.index.clear();
+										await describe();
+									})
+								);
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Prompts',
+				items: [
+					{
+						name: 'Slash prompts',
+						desc: 'Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is). {activeNote} brings in the note you have open.',
+						aliases: ['slash', 'commands', 'templates'],
+						render: (setting) => {
+							setting.addButton((b) =>
+								b.setButtonText('Restore defaults').onClick(async () => {
+									s.customPrompts = DEFAULT_PROMPTS.map((p) => ({ ...p }));
+									await save();
+									this.redraw();
+								})
+							);
+						},
+					},
+				],
+			},
+			{
+				type: 'list',
+				emptyState: 'No prompts yet.',
+				items: s.customPrompts.map((p) => ({
+					name: p.name || 'Prompt',
+					searchable: false,
+					render: (setting: Setting) => {
+						setting.setClass('lc-prompt-setting');
+						setting.addText((t) =>
+							t
+								.setPlaceholder('Name')
+								.setValue(p.name)
+								.onChange(async (v) => {
+									p.name = v;
+									await save();
+								})
+						);
+						setting.addTextArea((t) => {
+							t.inputEl.rows = 2;
+							t.setPlaceholder('Prompt')
+								.setValue(p.prompt)
+								.onChange(async (v) => {
+									p.prompt = v;
+									await save();
+								});
+						});
+					},
+				})),
+				onDelete: (index) => {
+					s.customPrompts.splice(index, 1);
+					void save().then(() => this.redraw());
+				},
+				addItem: {
+					name: 'Add prompt',
+					action: () => {
+						s.customPrompts.push({ name: 'New prompt', prompt: '' });
+						void save().then(() => this.redraw());
+					},
+				},
+			},
+		];
+	}
 
-		new Setting(containerEl).setName('Ollama').setHeading();
-		new Setting(containerEl)
-			.setName('Server URL')
-			.setDesc('Where your local Ollama server is running.')
-			.addText((t) =>
-				t
-					.setPlaceholder(DEFAULT_SETTINGS.ollamaUrl)
-					.setValue(s.ollamaUrl)
-					.onChange(async (v) => {
-						s.ollamaUrl = v.trim() || DEFAULT_SETTINGS.ollamaUrl;
-						await save();
-					})
-			);
-		new Setting(containerEl)
-			.setName('Temperature')
-			.setDesc('Lower is steadier and more literal, higher is looser and more creative.')
-			.addSlider((sl) =>
-				sl
-					.setLimits(0, 1.5, 0.05)
-					.setValue(s.temperature)
-					
-					.onChange(async (v) => {
-						s.temperature = v;
-						await save();
-					})
-			);
-		new Setting(containerEl)
-			.setName('Context window')
-			.setDesc('How many tokens the model can see at once. Bigger fits longer notes but uses more memory. 8192 suits an 8B model.')
-			.addDropdown((d) => {
-				for (const n of [4096, 8192, 16384, 32768]) d.addOption(String(n), n.toLocaleString());
-				d.setValue(String(s.contextWindow)).onChange(async (v) => {
-					s.contextWindow = Number(v);
-					await save();
-				});
-			});
+	// Redraw after a change that adds or removes settings.
+	private redraw(): void {
+		if (requireApiVersion('1.13.0')) this.update();
+		else this.display();
+	}
 
-		new Setting(containerEl).setName('Chat').setHeading();
-		new Setting(containerEl)
-			.setName('Include the current note')
-			.setDesc('Send the note you have open along with each message. It shows as a chip you can remove.')
-			.addToggle((t) =>
-				t.setValue(s.includeActiveNote).onChange(async (v) => {
-					s.includeActiveNote = v;
-					await save();
-				})
-			);
-		new Setting(containerEl)
-			.setName('System prompt')
-			.setDesc('Sent at the start of every conversation.')
-			.addTextArea((t) => {
-				t.inputEl.rows = 4;
-				t.inputEl.addClass('lc-setting-wide');
-				t.setValue(s.systemPrompt).onChange(async (v) => {
-					s.systemPrompt = v || DEFAULT_SYSTEM_PROMPT;
-					await save();
-				});
-			});
-		new Setting(containerEl)
-			.setName('Save chats automatically')
-			.setDesc('Every chat is saved as a note after each reply, so you can pick it back up from the history panel.')
-			.addToggle((t) =>
-				t.setValue(s.autosaveChats).onChange(async (v) => {
-					s.autosaveChats = v;
-					await save();
-				})
-			);
-		new Setting(containerEl)
-			.setName('Chat folder')
-			.setDesc('Where chats are saved. Created if it doesn\'t exist. Never included in Vault mode.')
-			.addText((t) =>
-				t
-					.setPlaceholder(DEFAULT_SETTINGS.chatSaveFolder)
-					.setValue(s.chatSaveFolder)
-					.onChange(async (v) => {
-						s.chatSaveFolder = v.trim() || DEFAULT_SETTINGS.chatSaveFolder;
-						await save();
-					})
-			);
-
-		new Setting(containerEl).setName('Vault mode').setHeading();
-		new Setting(containerEl)
-			.setName('Embedding model')
-			.setDesc('The small Ollama model that turns notes into searchable vectors. Install it once with: ollama pull nomic-embed-text')
-			.addText((t) =>
-				t
-					.setPlaceholder(DEFAULT_SETTINGS.embeddingModel)
-					.setValue(s.embeddingModel)
-					.onChange(async (v) => {
-						s.embeddingModel = v.trim() || DEFAULT_SETTINGS.embeddingModel;
-						await save();
-					})
-			);
-		new Setting(containerEl)
-			.setName('Passages per question')
-			.setDesc('How many note excerpts the model reads for each Vault-mode question.')
-			.addSlider((sl) =>
-				sl
-					.setLimits(2, 12, 1)
-					.setValue(s.vaultResults)
-					
-					.onChange(async (v) => {
-						s.vaultResults = v;
-						await save();
-					})
-			);
-		new Setting(containerEl)
-			.setName('Excluded folders')
-			.setDesc('One folder per line. Notes in these folders are never indexed or searched. The chat folder is always excluded.')
-			.addTextArea((t) => {
-				t.inputEl.rows = 5;
-				t.inputEl.addClass('lc-setting-wide');
-				t.setValue(s.excludedFolders.join('\n')).onChange(async (v) => {
-					s.excludedFolders = v
-						.split('\n')
-						.map((x) => x.trim())
-						.filter(Boolean);
-					await save();
-				});
-			});
-
-		const indexSetting = new Setting(containerEl).setName('Index');
-		const describe = async () => {
-			await this.plugin.index.load();
-			const n = this.plugin.index.fileCount;
-			indexSetting.setDesc(n ? `${n} notes indexed.` : 'Not built yet. It builds itself on your first Vault-mode question.');
-		};
-		void describe();
-		indexSetting
-			.addButton((b) =>
-				b
-					.setButtonText('Update now')
-					.setCta()
-					.onClick(async () => {
-						b.setDisabled(true);
-						try {
-							await this.plugin.index.update((p) => indexSetting.setDesc(`Indexing · ${p.done} of ${p.total} notes`));
-							await describe();
-						} catch (e) {
-							indexSetting.setDesc(String(e instanceof Error ? e.message : e));
-						}
-						b.setDisabled(false);
-					})
-			)
-			.addButton((b) =>
-				b.setButtonText('Delete index').onClick(async () => {
-					await this.plugin.index.clear();
-					await describe();
-				})
-			);
-
-		new Setting(containerEl).setName('Prompts').setHeading();
-		containerEl.createEl('p', {
-			cls: 'setting-item-description',
-			text: 'Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is). {activeNote} brings in the note you have open.',
-		});
-		s.customPrompts.forEach((p, i) => {
-			const row = new Setting(containerEl).setClass('lc-prompt-setting');
-			row.addText((t) =>
-				t
-					.setPlaceholder('Name')
-					.setValue(p.name)
-					.onChange(async (v) => {
-						p.name = v;
-						await save();
-					})
-			);
-			row.addTextArea((t) => {
-				t.inputEl.rows = 2;
-				t.setPlaceholder('Prompt')
-					.setValue(p.prompt)
-					.onChange(async (v) => {
-						p.prompt = v;
-						await save();
-					});
-			});
-			row.addExtraButton((b) =>
-				b
-					.setIcon('trash-2')
-					.setTooltip('Delete prompt')
-					.onClick(async () => {
-						s.customPrompts.splice(i, 1);
-						await save();
-						this.display();
-					})
-			);
-		});
-		new Setting(containerEl)
-			.addButton((b) =>
-				b.setButtonText('Add prompt').onClick(async () => {
-					s.customPrompts.push({ name: 'New prompt', prompt: '' });
-					await save();
-					this.display();
-				})
-			)
-			.addButton((b) =>
-				b.setButtonText('Restore defaults').onClick(async () => {
-					s.customPrompts = DEFAULT_PROMPTS.map((p) => ({ ...p }));
-					await save();
-					this.display();
-				})
-			);
+	// For Obsidian before 1.13, which calls display() instead.
+	display(): void {
+		this.containerEl.empty();
+		renderDefinitions(this.containerEl, this.getSettingDefinitions());
 	}
 }

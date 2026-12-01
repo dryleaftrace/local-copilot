@@ -23,8 +23,62 @@ __export(main_exports, {
   default: () => LocalCopilotPlugin
 });
 module.exports = __toCommonJS(main_exports);
+var import_obsidian2 = require("obsidian");
+
+// src/settings-compat.ts
 var import_obsidian = require("obsidian");
-var moment = import_obsidian.moment;
+function isVisible(visible) {
+  return typeof visible === "function" ? visible() : visible !== false;
+}
+function renderDefinitions(containerEl, items) {
+  var _a;
+  for (const item of items) {
+    if (!isVisible(item.visible))
+      continue;
+    if ("type" in item && (item.type === "group" || item.type === "list")) {
+      if (item.heading)
+        new import_obsidian.Setting(containerEl).setName(item.heading).setHeading();
+      const children = (_a = item.items) != null ? _a : [];
+      children.forEach((child, index) => {
+        if (!isVisible(child.visible) || !("name" in child))
+          return;
+        const setting = new import_obsidian.Setting(containerEl);
+        if (child.name)
+          setting.setName(child.name);
+        if (child.desc)
+          setting.setDesc(child.desc);
+        if ("render" in child && child.render)
+          child.render(setting, void 0);
+        if (item.type === "list" && "onDelete" in item && item.onDelete) {
+          const onDelete = item.onDelete;
+          setting.addExtraButton(
+            (button) => button.setIcon("trash-2").setTooltip("Remove").onClick(() => onDelete(index))
+          );
+        }
+      });
+      if (item.type === "list" && children.length === 0 && "emptyState" in item && item.emptyState) {
+        new import_obsidian.Setting(containerEl).setDesc(item.emptyState);
+      }
+      if (item.type === "list" && "addItem" in item && item.addItem) {
+        const add = item.addItem;
+        new import_obsidian.Setting(containerEl).addButton(
+          (button) => button.setButtonText(add.name).onClick(() => add.action(button.buttonEl))
+        );
+      }
+      continue;
+    }
+    if ("render" in item && item.render) {
+      const setting = new import_obsidian.Setting(containerEl);
+      setting.setName(item.name);
+      if (item.desc)
+        setting.setDesc(item.desc);
+      item.render(setting, void 0);
+    }
+  }
+}
+
+// src/main.ts
+var moment = import_obsidian2.moment;
 var VIEW_TYPE = "comes-view";
 var DATA_MARKER = "comes-data:";
 var OLD_DATA_MARKER = "local-copilot-data:";
@@ -103,12 +157,12 @@ function dot(a, b) {
   return s;
 }
 function icon(el, name) {
-  (0, import_obsidian.setIcon)(el, name);
+  (0, import_obsidian2.setIcon)(el, name);
   return el;
 }
 function iconButton(parent, iconName, label, cls = "") {
   const btn = parent.createEl("button", { cls: `lc-icon-btn clickable-icon ${cls}`.trim(), attr: { "aria-label": label } });
-  (0, import_obsidian.setIcon)(btn, iconName);
+  (0, import_obsidian2.setIcon)(btn, iconName);
   return btn;
 }
 function isAbortError(e) {
@@ -118,7 +172,7 @@ function isAbortError(e) {
 }
 async function fetchOllamaModels(baseUrl) {
   var _a;
-  const res = await (0, import_obsidian.requestUrl)({ url: `${baseUrl}/api/tags`, throw: false });
+  const res = await (0, import_obsidian2.requestUrl)({ url: `${baseUrl}/api/tags`, throw: false });
   if (res.status >= 400)
     throw new Error(`Ollama error (${res.status})`);
   const data = res.json;
@@ -167,7 +221,7 @@ async function streamOllamaChat(baseUrl, body, signal, onChunk) {
 }
 async function ollamaEmbed(baseUrl, model, inputs) {
   var _a, _b;
-  const res = await (0, import_obsidian.requestUrl)({
+  const res = await (0, import_obsidian2.requestUrl)({
     url: `${baseUrl}/api/embed`,
     method: "POST",
     contentType: "application/json",
@@ -227,7 +281,7 @@ var VaultIndex = class {
     this.plugin = plugin;
   }
   get path() {
-    return (0, import_obsidian.normalizePath)(`${this.plugin.manifest.dir}/vault-index.json`);
+    return (0, import_obsidian2.normalizePath)(`${this.plugin.manifest.dir}/vault-index.json`);
   }
   get app() {
     return this.plugin.app;
@@ -237,7 +291,7 @@ var VaultIndex = class {
   }
   isExcluded(path) {
     const p = path.toLowerCase();
-    const folders = [this.plugin.settings.chatSaveFolder, ...this.plugin.settings.excludedFolders].map((f) => (0, import_obsidian.normalizePath)(f.trim()).toLowerCase()).filter((f) => f && f !== "/");
+    const folders = [this.plugin.settings.chatSaveFolder, ...this.plugin.settings.excludedFolders].map((f) => (0, import_obsidian2.normalizePath)(f.trim()).toLowerCase()).filter((f) => f && f !== "/");
     return folders.some((f) => p === f || p.startsWith(`${f}/`));
   }
   async load() {
@@ -369,7 +423,7 @@ ${p.text}`)
     return out;
   }
 };
-var LocalCopilotView = class extends import_obsidian.ItemView {
+var LocalCopilotView = class extends import_obsidian2.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.history = [];
@@ -465,7 +519,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
         this.renderEmptyState();
     })());
     this.sendBtn = toolbar.createEl("button", { cls: "lc-send-btn", attr: { "aria-label": "Send" } });
-    (0, import_obsidian.setIcon)(this.sendBtn, "arrow-up");
+    (0, import_obsidian2.setIcon)(this.sendBtn, "arrow-up");
     this.sendBtn.addEventListener("click", () => {
       if (this.sending)
         this.stopGenerating();
@@ -535,7 +589,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
   get currentNote() {
     var _a, _b, _c;
     const f = (_c = (_b = this.app.workspace.getActiveFile()) != null ? _b : (_a = this.plugin.getMarkdownView()) == null ? void 0 : _a.file) != null ? _c : null;
-    return f instanceof import_obsidian.TFile && f.extension === "md" ? f : null;
+    return f instanceof import_obsidian2.TFile && f.extension === "md" ? f : null;
   }
   get activeNoteInContext() {
     const f = this.currentNote;
@@ -548,7 +602,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
   addActiveNote() {
     const f = this.currentNote;
     if (!f) {
-      new import_obsidian.Notice("Open a note first.");
+      new import_obsidian2.Notice("Open a note first.");
       return false;
     }
     this.activeNoteRequested = true;
@@ -601,7 +655,7 @@ var LocalCopilotView = class extends import_obsidian.ItemView {
     icon(chip.createSpan({ cls: "lc-chip-icon" }), iconName);
     chip.createSpan({ cls: "lc-chip-label", text: label });
     const x = chip.createSpan({ cls: "lc-chip-dismiss", attr: { "aria-label": "Remove" } });
-    (0, import_obsidian.setIcon)(x, "x");
+    (0, import_obsidian2.setIcon)(x, "x");
     x.addEventListener("click", onDismiss);
   }
   addSelectionContext(text, sourceName) {
@@ -886,7 +940,7 @@ ${rest}` : p.prompt;
   setSending(sending) {
     this.sending = sending;
     this.sendBtn.empty();
-    (0, import_obsidian.setIcon)(this.sendBtn, sending ? "square" : "arrow-up");
+    (0, import_obsidian2.setIcon)(this.sendBtn, sending ? "square" : "arrow-up");
     this.sendBtn.setAttr("aria-label", sending ? "Stop (Esc)" : "Send");
     this.sendBtn.toggleClass("is-stop", sending);
   }
@@ -901,7 +955,7 @@ ${rest}` : p.prompt;
     if (!this.settings.model || !this.availableModels.includes(this.settings.model))
       await this.loadModelList();
     if (!this.settings.model) {
-      new import_obsidian.Notice("Comes:no model available. Is Ollama running?");
+      new import_obsidian2.Notice("Comes:no model available. Is Ollama running?");
       return;
     }
     this.inputEl.value = "";
@@ -952,7 +1006,7 @@ ${rest}` : p.prompt;
             return;
           lastRender = now;
           content.empty();
-          void import_obsidian.MarkdownRenderer.render(this.app, text, content, "", this);
+          void import_obsidian2.MarkdownRenderer.render(this.app, text, content, "", this);
           this.scrollToBottom(true);
         }
       );
@@ -1082,7 +1136,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const el = this.messagesEl.createDiv({ cls: `lc-msg lc-msg-${msg.role}` });
     el.dataset.msgIndex = String(index);
     const content = el.createDiv({ cls: "lc-msg-content markdown-rendered" });
-    void import_obsidian.MarkdownRenderer.render(this.app, msg.content, content, "", this);
+    void import_obsidian2.MarkdownRenderer.render(this.app, msg.content, content, "", this);
     if (msg.role === "assistant") {
       if (msg.stopped)
         el.createDiv({ cls: "lc-stopped", text: "Stopped" });
@@ -1110,10 +1164,10 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
       var _a, _b;
       await navigator.clipboard.writeText((_b = (_a = this.history[index]) == null ? void 0 : _a.content) != null ? _b : "");
       copy.empty();
-      (0, import_obsidian.setIcon)(copy, "check");
+      (0, import_obsidian2.setIcon)(copy, "check");
       window.setTimeout(() => {
         copy.empty();
-        (0, import_obsidian.setIcon)(copy, "copy");
+        (0, import_obsidian2.setIcon)(copy, "copy");
       }, 1200);
     })());
     if (role === "user") {
@@ -1146,13 +1200,13 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const text = (_b = (_a = this.history[index]) == null ? void 0 : _a.content) != null ? _b : "";
     const view = this.plugin.getMarkdownView();
     if (!view) {
-      new import_obsidian.Notice("Open a note first, then try again.");
+      new import_obsidian2.Notice("Open a note first, then try again.");
       return;
     }
     const editor = view.editor;
     if (how === "replace") {
       if (!editor.getSelection()) {
-        new import_obsidian.Notice("Select the text you want replaced in your note first.");
+        new import_obsidian2.Notice("Select the text you want replaced in your note first.");
         return;
       }
       editor.replaceSelection(text);
@@ -1166,7 +1220,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
       });
     }
     this.app.workspace.setActiveLeaf(view.leaf, { focus: true });
-    new import_obsidian.Notice(how === "replace" ? "Selection replaced." : "Inserted into the note.");
+    new import_obsidian2.Notice(how === "replace" ? "Selection replaced." : "Inserted into the note.");
   }
   // ---------- Edit / regenerate ----------
   beginEdit(el, index) {
@@ -1239,7 +1293,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
   async writeChatFile() {
     if (this.history.length === 0)
       return null;
-    const folder = (0, import_obsidian.normalizePath)(this.settings.chatSaveFolder || DEFAULT_SETTINGS.chatSaveFolder);
+    const folder = (0, import_obsidian2.normalizePath)(this.settings.chatSaveFolder || DEFAULT_SETTINGS.chatSaveFolder);
     const body = this.chatMarkdown();
     if (this.chatFile && this.app.vault.getAbstractFileByPath(this.chatFile.path)) {
       await this.app.vault.modify(this.chatFile, body);
@@ -1249,9 +1303,9 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
       await this.app.vault.createFolder(folder).catch(() => {
       });
     const base = `${this.chatTitle()} \u2014 ${moment(this.chatCreated).format("YYYY-MM-DD HH-mm-ss")}`;
-    let path = (0, import_obsidian.normalizePath)(`${folder}/${base}.md`);
+    let path = (0, import_obsidian2.normalizePath)(`${folder}/${base}.md`);
     for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++)
-      path = (0, import_obsidian.normalizePath)(`${folder}/${base} ${n}.md`);
+      path = (0, import_obsidian2.normalizePath)(`${folder}/${base} ${n}.md`);
     this.chatFile = await this.app.vault.create(path, body);
     return this.chatFile;
   }
@@ -1268,7 +1322,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
   }
   async saveChatAndOpen() {
     if (this.history.length === 0) {
-      new import_obsidian.Notice("Nothing to save yet.");
+      new import_obsidian2.Notice("Nothing to save yet.");
       return;
     }
     try {
@@ -1276,7 +1330,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
       if (file)
         await this.app.workspace.getLeaf("tab").openFile(file);
     } catch (e) {
-      new import_obsidian.Notice(`Could not save the chat: ${e}`);
+      new import_obsidian2.Notice(`Could not save the chat: ${e}`);
     }
   }
   startNewChat() {
@@ -1310,10 +1364,10 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     this.historyPanelEl.empty();
   }
   savedChatFiles() {
-    const folder = this.app.vault.getAbstractFileByPath((0, import_obsidian.normalizePath)(this.settings.chatSaveFolder));
-    if (!(folder instanceof import_obsidian.TFolder))
+    const folder = this.app.vault.getAbstractFileByPath((0, import_obsidian2.normalizePath)(this.settings.chatSaveFolder));
+    if (!(folder instanceof import_obsidian2.TFolder))
       return [];
-    return folder.children.filter((f) => f instanceof import_obsidian.TFile && f.extension === "md").sort((a, b) => b.stat.mtime - a.stat.mtime);
+    return folder.children.filter((f) => f instanceof import_obsidian2.TFile && f.extension === "md").sort((a, b) => b.stat.mtime - a.stat.mtime);
   }
   renderHistory(filter = "") {
     const panel = this.historyPanelEl;
@@ -1398,7 +1452,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const text = await this.app.vault.read(file);
     const parsed = parseSavedChat(text);
     if (!parsed) {
-      new import_obsidian.Notice("Could not read that chat. Opening it as a note instead.");
+      new import_obsidian2.Notice("Could not read that chat. Opening it as a note instead.");
       void this.app.workspace.getLeaf("tab").openFile(file);
       return;
     }
@@ -1442,7 +1496,7 @@ function parseSavedChat(text) {
   messages.forEach((m) => m.content = m.content.trim());
   return messages.length ? { version: 1, created: 0, model: "", messages } : null;
 }
-var LocalCopilotPlugin = class extends import_obsidian.Plugin {
+var LocalCopilotPlugin = class extends import_obsidian2.Plugin {
   constructor() {
     super(...arguments);
     this.settings = DEFAULT_SETTINGS;
@@ -1501,17 +1555,17 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
         );
       })
     );
-    this.lastMarkdownView = this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView);
+    this.lastMarkdownView = this.app.workspace.getActiveViewOfType(import_obsidian2.MarkdownView);
     this.registerEvent(
       this.app.workspace.on("active-leaf-change", (leaf) => {
-        if ((leaf == null ? void 0 : leaf.view) instanceof import_obsidian.MarkdownView)
+        if ((leaf == null ? void 0 : leaf.view) instanceof import_obsidian2.MarkdownView)
           this.lastMarkdownView = leaf.view;
       })
     );
     this.addSettingTab(new LocalCopilotSettingTab(this.app, this));
   }
   getMarkdownView() {
-    const active = this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView);
+    const active = this.app.workspace.getActiveViewOfType(import_obsidian2.MarkdownView);
     if (active)
       return active;
     const v = this.lastMarkdownView;
@@ -1546,149 +1600,267 @@ var LocalCopilotPlugin = class extends import_obsidian.Plugin {
     await this.saveData(this.settings);
   }
 };
-var LocalCopilotSettingTab = class extends import_obsidian.PluginSettingTab {
+var LocalCopilotSettingTab = class extends import_obsidian2.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
-  display() {
-    const { containerEl } = this;
+  // Obsidian 1.13+ draws the tab from these and lists them in settings search.
+  getSettingDefinitions() {
     const s = this.plugin.settings;
     const save = () => this.plugin.saveSettings();
-    containerEl.empty();
-    new import_obsidian.Setting(containerEl).setName("Ollama").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Server URL").setDesc("Where your local Ollama server is running.").addText(
-      (t) => t.setPlaceholder(DEFAULT_SETTINGS.ollamaUrl).setValue(s.ollamaUrl).onChange(async (v) => {
-        s.ollamaUrl = v.trim() || DEFAULT_SETTINGS.ollamaUrl;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Temperature").setDesc("Lower is steadier and more literal, higher is looser and more creative.").addSlider(
-      (sl) => sl.setLimits(0, 1.5, 0.05).setValue(s.temperature).onChange(async (v) => {
-        s.temperature = v;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Context window").setDesc("How many tokens the model can see at once. Bigger fits longer notes but uses more memory. 8192 suits an 8B model.").addDropdown((d) => {
-      for (const n of [4096, 8192, 16384, 32768])
-        d.addOption(String(n), n.toLocaleString());
-      d.setValue(String(s.contextWindow)).onChange(async (v) => {
-        s.contextWindow = Number(v);
-        await save();
-      });
-    });
-    new import_obsidian.Setting(containerEl).setName("Chat").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Include the current note").setDesc("Send the note you have open along with each message. It shows as a chip you can remove.").addToggle(
-      (t) => t.setValue(s.includeActiveNote).onChange(async (v) => {
-        s.includeActiveNote = v;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("System prompt").setDesc("Sent at the start of every conversation.").addTextArea((t) => {
-      t.inputEl.rows = 4;
-      t.inputEl.addClass("lc-setting-wide");
-      t.setValue(s.systemPrompt).onChange(async (v) => {
-        s.systemPrompt = v || DEFAULT_SYSTEM_PROMPT;
-        await save();
-      });
-    });
-    new import_obsidian.Setting(containerEl).setName("Save chats automatically").setDesc("Every chat is saved as a note after each reply, so you can pick it back up from the history panel.").addToggle(
-      (t) => t.setValue(s.autosaveChats).onChange(async (v) => {
-        s.autosaveChats = v;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Chat folder").setDesc("Where chats are saved. Created if it doesn't exist. Never included in Vault mode.").addText(
-      (t) => t.setPlaceholder(DEFAULT_SETTINGS.chatSaveFolder).setValue(s.chatSaveFolder).onChange(async (v) => {
-        s.chatSaveFolder = v.trim() || DEFAULT_SETTINGS.chatSaveFolder;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Vault mode").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Embedding model").setDesc("The small Ollama model that turns notes into searchable vectors. Install it once with: ollama pull nomic-embed-text").addText(
-      (t) => t.setPlaceholder(DEFAULT_SETTINGS.embeddingModel).setValue(s.embeddingModel).onChange(async (v) => {
-        s.embeddingModel = v.trim() || DEFAULT_SETTINGS.embeddingModel;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Passages per question").setDesc("How many note excerpts the model reads for each Vault-mode question.").addSlider(
-      (sl) => sl.setLimits(2, 12, 1).setValue(s.vaultResults).onChange(async (v) => {
-        s.vaultResults = v;
-        await save();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Excluded folders").setDesc("One folder per line. Notes in these folders are never indexed or searched. The chat folder is always excluded.").addTextArea((t) => {
-      t.inputEl.rows = 5;
-      t.inputEl.addClass("lc-setting-wide");
-      t.setValue(s.excludedFolders.join("\n")).onChange(async (v) => {
-        s.excludedFolders = v.split("\n").map((x) => x.trim()).filter(Boolean);
-        await save();
-      });
-    });
-    const indexSetting = new import_obsidian.Setting(containerEl).setName("Index");
-    const describe = async () => {
-      await this.plugin.index.load();
-      const n = this.plugin.index.fileCount;
-      indexSetting.setDesc(n ? `${n} notes indexed.` : "Not built yet. It builds itself on your first Vault-mode question.");
-    };
-    void describe();
-    indexSetting.addButton(
-      (b) => b.setButtonText("Update now").setCta().onClick(async () => {
-        b.setDisabled(true);
-        try {
-          await this.plugin.index.update((p) => indexSetting.setDesc(`Indexing \xB7 ${p.done} of ${p.total} notes`));
-          await describe();
-        } catch (e) {
-          indexSetting.setDesc(String(e instanceof Error ? e.message : e));
+    return [
+      {
+        type: "group",
+        heading: "Ollama",
+        items: [
+          {
+            name: "Server URL",
+            desc: "Where your local Ollama server is running.",
+            aliases: ["ollama", "address", "host", "port"],
+            render: (setting) => {
+              setting.addText(
+                (t) => t.setPlaceholder(DEFAULT_SETTINGS.ollamaUrl).setValue(s.ollamaUrl).onChange(async (v) => {
+                  s.ollamaUrl = v.trim() || DEFAULT_SETTINGS.ollamaUrl;
+                  await save();
+                })
+              );
+            }
+          },
+          {
+            name: "Temperature",
+            desc: "Lower is steadier and more literal, higher is looser and more creative.",
+            aliases: ["creativity", "randomness"],
+            render: (setting) => {
+              setting.addSlider(
+                (sl) => sl.setLimits(0, 1.5, 0.05).setValue(s.temperature).onChange(async (v) => {
+                  s.temperature = v;
+                  await save();
+                })
+              );
+            }
+          },
+          {
+            name: "Context window",
+            desc: "How many tokens the model can see at once. Bigger fits longer notes but uses more memory. 8192 suits an 8B model.",
+            aliases: ["tokens", "memory"],
+            render: (setting) => {
+              setting.addDropdown((d) => {
+                for (const n of [4096, 8192, 16384, 32768])
+                  d.addOption(String(n), n.toLocaleString());
+                d.setValue(String(s.contextWindow)).onChange(async (v) => {
+                  s.contextWindow = Number(v);
+                  await save();
+                });
+              });
+            }
+          }
+        ]
+      },
+      {
+        type: "group",
+        heading: "Chat",
+        items: [
+          {
+            name: "Include the current note",
+            desc: "Send the note you have open along with each message. It shows as a chip you can remove.",
+            aliases: ["active note", "context"],
+            render: (setting) => {
+              setting.addToggle(
+                (t) => t.setValue(s.includeActiveNote).onChange(async (v) => {
+                  s.includeActiveNote = v;
+                  await save();
+                })
+              );
+            }
+          },
+          {
+            name: "System prompt",
+            desc: "Sent at the start of every conversation.",
+            aliases: ["instructions", "persona"],
+            render: (setting) => {
+              setting.addTextArea((t) => {
+                t.inputEl.rows = 4;
+                t.inputEl.addClass("lc-setting-wide");
+                t.setValue(s.systemPrompt).onChange(async (v) => {
+                  s.systemPrompt = v || DEFAULT_SYSTEM_PROMPT;
+                  await save();
+                });
+              });
+            }
+          },
+          {
+            name: "Save chats automatically",
+            desc: "Every chat is saved as a note after each reply, so you can pick it back up from the history panel.",
+            aliases: ["autosave", "history"],
+            render: (setting) => {
+              setting.addToggle(
+                (t) => t.setValue(s.autosaveChats).onChange(async (v) => {
+                  s.autosaveChats = v;
+                  await save();
+                })
+              );
+            }
+          },
+          {
+            name: "Chat folder",
+            desc: "Where chats are saved. Created if it doesn't exist. Never included in Vault mode.",
+            aliases: ["history", "folder"],
+            render: (setting) => {
+              setting.addText(
+                (t) => t.setPlaceholder(DEFAULT_SETTINGS.chatSaveFolder).setValue(s.chatSaveFolder).onChange(async (v) => {
+                  s.chatSaveFolder = v.trim() || DEFAULT_SETTINGS.chatSaveFolder;
+                  await save();
+                })
+              );
+            }
+          }
+        ]
+      },
+      {
+        type: "group",
+        heading: "Vault mode",
+        items: [
+          {
+            name: "Embedding model",
+            desc: "The small Ollama model that turns notes into searchable vectors. Install it once with: ollama pull nomic-embed-text",
+            aliases: ["embeddings", "nomic", "search"],
+            render: (setting) => {
+              setting.addText(
+                (t) => t.setPlaceholder(DEFAULT_SETTINGS.embeddingModel).setValue(s.embeddingModel).onChange(async (v) => {
+                  s.embeddingModel = v.trim() || DEFAULT_SETTINGS.embeddingModel;
+                  await save();
+                })
+              );
+            }
+          },
+          {
+            name: "Passages per question",
+            desc: "How many note excerpts the model reads for each Vault-mode question.",
+            aliases: ["results", "excerpts"],
+            render: (setting) => {
+              setting.addSlider(
+                (sl) => sl.setLimits(2, 12, 1).setValue(s.vaultResults).onChange(async (v) => {
+                  s.vaultResults = v;
+                  await save();
+                })
+              );
+            }
+          },
+          {
+            name: "Excluded folders",
+            desc: "One folder per line. Notes in these folders are never indexed or searched. The chat folder is always excluded.",
+            aliases: ["private", "ignore", "exclude"],
+            render: (setting) => {
+              setting.addTextArea((t) => {
+                t.inputEl.rows = 5;
+                t.inputEl.addClass("lc-setting-wide");
+                t.setValue(s.excludedFolders.join("\n")).onChange(async (v) => {
+                  s.excludedFolders = v.split("\n").map((x) => x.trim()).filter(Boolean);
+                  await save();
+                });
+              });
+            }
+          },
+          {
+            name: "Index",
+            desc: "Checking\u2026",
+            aliases: ["rebuild", "reindex", "update"],
+            render: (setting) => {
+              const describe = async () => {
+                await this.plugin.index.load();
+                const n = this.plugin.index.fileCount;
+                setting.setDesc(n ? `${n} notes indexed.` : "Not built yet. It builds itself on your first Vault-mode question.");
+              };
+              void describe();
+              setting.addButton(
+                (b) => b.setButtonText("Update now").setCta().onClick(async () => {
+                  b.setDisabled(true);
+                  try {
+                    await this.plugin.index.update((p) => setting.setDesc(`Indexing \xB7 ${p.done} of ${p.total} notes`));
+                    await describe();
+                  } catch (e) {
+                    setting.setDesc(String(e instanceof Error ? e.message : e));
+                  }
+                  b.setDisabled(false);
+                })
+              ).addButton(
+                (b) => b.setButtonText("Delete index").onClick(async () => {
+                  await this.plugin.index.clear();
+                  await describe();
+                })
+              );
+            }
+          }
+        ]
+      },
+      {
+        type: "group",
+        heading: "Prompts",
+        items: [
+          {
+            name: "Slash prompts",
+            desc: "Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is). {activeNote} brings in the note you have open.",
+            aliases: ["slash", "commands", "templates"],
+            render: (setting) => {
+              setting.addButton(
+                (b) => b.setButtonText("Restore defaults").onClick(async () => {
+                  s.customPrompts = DEFAULT_PROMPTS.map((p) => ({ ...p }));
+                  await save();
+                  this.redraw();
+                })
+              );
+            }
+          }
+        ]
+      },
+      {
+        type: "list",
+        emptyState: "No prompts yet.",
+        items: s.customPrompts.map((p) => ({
+          name: p.name || "Prompt",
+          searchable: false,
+          render: (setting) => {
+            setting.setClass("lc-prompt-setting");
+            setting.addText(
+              (t) => t.setPlaceholder("Name").setValue(p.name).onChange(async (v) => {
+                p.name = v;
+                await save();
+              })
+            );
+            setting.addTextArea((t) => {
+              t.inputEl.rows = 2;
+              t.setPlaceholder("Prompt").setValue(p.prompt).onChange(async (v) => {
+                p.prompt = v;
+                await save();
+              });
+            });
+          }
+        })),
+        onDelete: (index) => {
+          s.customPrompts.splice(index, 1);
+          void save().then(() => this.redraw());
+        },
+        addItem: {
+          name: "Add prompt",
+          action: () => {
+            s.customPrompts.push({ name: "New prompt", prompt: "" });
+            void save().then(() => this.redraw());
+          }
         }
-        b.setDisabled(false);
-      })
-    ).addButton(
-      (b) => b.setButtonText("Delete index").onClick(async () => {
-        await this.plugin.index.clear();
-        await describe();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Prompts").setHeading();
-    containerEl.createEl("p", {
-      cls: "setting-item-description",
-      text: "Type / at the start of a message to use these. {selection} stands for the text you have highlighted (or the current note if nothing is). {activeNote} brings in the note you have open."
-    });
-    s.customPrompts.forEach((p, i) => {
-      const row = new import_obsidian.Setting(containerEl).setClass("lc-prompt-setting");
-      row.addText(
-        (t) => t.setPlaceholder("Name").setValue(p.name).onChange(async (v) => {
-          p.name = v;
-          await save();
-        })
-      );
-      row.addTextArea((t) => {
-        t.inputEl.rows = 2;
-        t.setPlaceholder("Prompt").setValue(p.prompt).onChange(async (v) => {
-          p.prompt = v;
-          await save();
-        });
-      });
-      row.addExtraButton(
-        (b) => b.setIcon("trash-2").setTooltip("Delete prompt").onClick(async () => {
-          s.customPrompts.splice(i, 1);
-          await save();
-          this.display();
-        })
-      );
-    });
-    new import_obsidian.Setting(containerEl).addButton(
-      (b) => b.setButtonText("Add prompt").onClick(async () => {
-        s.customPrompts.push({ name: "New prompt", prompt: "" });
-        await save();
-        this.display();
-      })
-    ).addButton(
-      (b) => b.setButtonText("Restore defaults").onClick(async () => {
-        s.customPrompts = DEFAULT_PROMPTS.map((p) => ({ ...p }));
-        await save();
-        this.display();
-      })
-    );
+      }
+    ];
+  }
+  // Redraw after a change that adds or removes settings.
+  redraw() {
+    if ((0, import_obsidian2.requireApiVersion)("1.13.0"))
+      this.update();
+    else
+      this.display();
+  }
+  // For Obsidian before 1.13, which calls display() instead.
+  display() {
+    this.containerEl.empty();
+    renderDefinitions(this.containerEl, this.getSettingDefinitions());
   }
 };
