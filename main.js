@@ -24,6 +24,7 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
+var moment = import_obsidian.moment;
 var VIEW_TYPE = "comes-view";
 var DATA_MARKER = "comes-data:";
 var OLD_DATA_MARKER = "local-copilot-data:";
@@ -1222,7 +1223,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     const lines = [
       `# ${title}`,
       "",
-      `*Comes \xB7 ${this.settings.model || "unknown model"} \xB7 ${(0, import_obsidian.moment)(this.chatCreated).format("YYYY-MM-DD HH:mm")}*`,
+      `*Comes \xB7 ${this.settings.model || "unknown model"} \xB7 ${moment(this.chatCreated).format("YYYY-MM-DD HH:mm")}*`,
       ""
     ];
     for (const m of this.history) {
@@ -1247,7 +1248,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     if (!this.app.vault.getAbstractFileByPath(folder))
       await this.app.vault.createFolder(folder).catch(() => {
       });
-    const base = `${this.chatTitle()} \u2014 ${(0, import_obsidian.moment)(this.chatCreated).format("YYYY-MM-DD HH-mm-ss")}`;
+    const base = `${this.chatTitle()} \u2014 ${moment(this.chatCreated).format("YYYY-MM-DD HH-mm-ss")}`;
     let path = (0, import_obsidian.normalizePath)(`${folder}/${base}.md`);
     for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++)
       path = (0, import_obsidian.normalizePath)(`${folder}/${base} ${n}.md`);
@@ -1347,7 +1348,7 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
           row.addClass("is-current");
         const text = row.createDiv({ cls: "lc-history-item-text" });
         text.createDiv({ cls: "lc-history-item-title", text: file.basename.replace(/ — \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}( \d+)?$/, "") });
-        text.createDiv({ cls: "lc-history-item-date", text: (0, import_obsidian.moment)(file.stat.mtime).format("MMM D, HH:mm") });
+        text.createDiv({ cls: "lc-history-item-date", text: moment(file.stat.mtime).format("MMM D, HH:mm") });
         text.addEventListener("click", () => void this.loadChat(file));
         const acts = row.createDiv({ cls: "lc-history-item-actions" });
         iconButton(acts, "file-text", "Open as note").addEventListener("click", (e) => {
@@ -1380,14 +1381,14 @@ ${excerpts.join("\n\n")}` : `${VAULT_INSTRUCTIONS}
     draw();
   }
   dateGroup(ts) {
-    const d = (0, import_obsidian.moment)(ts);
-    if (d.isSame((0, import_obsidian.moment)(), "day"))
+    const d = moment(ts);
+    if (d.isSame(moment(), "day"))
       return "Today";
-    if (d.isSame((0, import_obsidian.moment)().subtract(1, "day"), "day"))
+    if (d.isSame(moment().subtract(1, "day"), "day"))
       return "Yesterday";
-    if (d.isAfter((0, import_obsidian.moment)().subtract(7, "days")))
+    if (d.isAfter(moment().subtract(7, "days")))
       return "This week";
-    if (d.isSame((0, import_obsidian.moment)(), "year"))
+    if (d.isSame(moment(), "year"))
       return d.format("MMMM");
     return d.format("MMMM YYYY");
   }

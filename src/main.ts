@@ -11,11 +11,22 @@ import {
 	TFile,
 	TFolder,
 	WorkspaceLeaf,
-	moment,
+	moment as obsidianMoment,
 	normalizePath,
 	requestUrl,
 	setIcon,
 } from 'obsidian';
+
+// Obsidian bundles moment.js. Its types live in a package Comes doesn't list
+// (the directory's checker bans listing moment), so the few methods used here
+// are typed locally instead.
+interface Moment {
+	subtract(amount: number, unit: string): Moment;
+	isSame(other: Moment, unit?: string): boolean;
+	isAfter(other: Moment, unit?: string): boolean;
+	format(format?: string): string;
+}
+const moment = obsidianMoment as unknown as (input?: number) => Moment;
 
 const VIEW_TYPE = 'comes-view';
 // Saved chats end with a hidden block holding the chat as data. Chats saved

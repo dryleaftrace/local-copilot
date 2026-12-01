@@ -1,6 +1,6 @@
 {
   "name": "comes",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Chat with your local Ollama models in a sidebar, with your notes as context. Nothing leaves your computer.",
   "main": "main.js",
   "scripts": {
